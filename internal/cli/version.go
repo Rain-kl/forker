@@ -26,7 +26,6 @@ type InstallRecord struct {
 	UpstreamRemote string            `json:"upstream_remote"`
 	UpstreamBranch string            `json:"upstream_branch"`
 	ExtensionRoot  string            `json:"extension_root"`
-	Claude         bool              `json:"claude"`
 	Cursor         bool              `json:"cursor"`
 	Minimal        bool              `json:"minimal"`
 	ManagedFiles   []string          `json:"managed_files"`

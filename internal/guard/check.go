@@ -97,7 +97,7 @@ func CheckDiff(repo, explicitBase string, data map[string]any, manifestPath stri
 	return report
 }
 
-var managementPaths = []string{".fork/", ".agents/skills/", "AGENTS.md", "agents.md", ".claude/skills/", "CLAUDE.md", ".cursor/rules/forker.mdc"}
+var managementPaths = []string{".fork/", ".agents/skills/", "AGENTS.md", "agents.md", ".cursor/rules/forker.mdc"}
 
 func (r *CheckDiffReport) checkPaths(data map[string]any, policy manifest.DeltaPolicy, stats []gitutil.FileStat) {
 	var patterns, untracked, unregistered []string

@@ -98,18 +98,18 @@ your-fork/
 常用可选参数：
 
 ```bash
-forker init --claude                 # 额外在 CLAUDE.md 写入引用区块并安装 .claude/skills/
 forker init --cursor                 # 额外生成 .cursor/rules/forker.mdc
-forker init --all-agents             # 一次适配 Codex / OpenCode / Antigravity / Claude Code / Cursor
+forker init --all-agents             # 启用额外工具适配文件（目前含 Cursor 规则）
 forker init --minimal                # 仅写入 AGENTS.md 区块与 .fork/（不往目标仓库写入 skills/）
 forker init --extension-root custom/ # 自定义定制代码隔离目录（默认 fork/）
 forker init --upstream upstream/main # 显式指定上游基准（默认自动探测 upstream remote）
 forker init --no-commit              # 跳过初始化后的自动 Git 提交
 forker init --dry-run                # 仅预览，不写入磁盘
-forker init --update-skills --dry-run # 预览仅刷新同名内置技能，可加 --claude
+forker init --update-skills --dry-run # 预览仅刷新 .agents/skills/ 同名内置技能
 ```
 
-> - `AGENTS.md`（若项目已有则复用现有 `AGENTS.md`/`agents.md`）与 `CLAUDE.md` 均使用 `<!-- forker:start -->` / `<!-- forker:end -->` 标记包裹，**不会覆盖项目原有内容**；传 `--force` 也仅更新标记区块内部。
+> - Claude Code、Codex、OpenCode、Antigravity 统一使用默认的 `AGENTS.md` 和 `.agents/skills/`，不会单独生成 `CLAUDE.md` 或 `.claude/`。
+> - `AGENTS.md`（若项目已有则复用现有 `AGENTS.md`/`agents.md`）使用 `<!-- forker:start -->` / `<!-- forker:end -->` 标记包裹，**不会覆盖项目原有内容**；传 `--force` 也仅更新标记区块内部。
 > - 在 Git 仓库中执行 `forker init` 时，会自动写入 `.fork/version.json` 并仅暂存/提交 Forker 写入的文件（提交包含 `Forker-Version` Trailer；若暂存区已有其他未提交改动会中止提交以免混入）。
 > - `forker init` 不会误把 `origin` 当成 `upstream`（因为 Fork 项目的 `origin` 通常是你自己的仓库）。若未配置 `upstream`，请先核实仓库地址、跟踪分支和本地引用。
 
@@ -126,7 +126,7 @@ forker upgrade --no-commit           # 仅更新文件，不自动提交
 
 升级规则：
 - 读取 `.fork/version.json` 中的旧版本与安装选项，并结合 `Forker-Version` Trailer 定位当时提交记录，清除旧版安装的全部托管工作流文件（包括新版中已重命名或删除的 Skill/模板）和旧标记区块，再写入当前版本。
-- **始终保留**用户治理状态（`.fork/manifest.yaml`、`.fork/ledger.yaml`、`.fork/gates.yaml`、自定义契约与审查记录）以及 `AGENTS.md`/`CLAUDE.md` 中标记区块外的所有内容。
+- **始终保留**用户治理状态（`.fork/manifest.yaml`、`.fork/ledger.yaml`、`.fork/gates.yaml`、自定义契约与审查记录）以及 `AGENTS.md` 中标记区块外的所有内容。若旧版本曾生成过 `CLAUDE.md` 标记区块或 `.claude/skills/`，升级时会自动清理并迁移到统一的 `AGENTS.md` 与 `.agents/skills/`。
 - 若检测到旧版托管文件被本地改动，默认中止升级以免覆盖，确认后可传 `--force`。
 
 ### 5. 安全卸载 / 移除
@@ -138,7 +138,7 @@ forker remove --keep-state           # 始终保留 .fork/ 目录
 forker remove --purge                # 连同包含定制记录的 .fork/ 一并删除
 ```
 
-`forker remove` 只删除 `<!-- forker:start -->` 与 `<!-- forker:end -->` 之间的内容（保留项目原有 `AGENTS.md`/`CLAUDE.md` 内容；若移除后为空文件则一并删除），只移除与当前内置版本一致的技能入口和 Cursor 规则。自定义文件、已修改的模板和无法按默认配置重建的 `.fork/` 会保留。
+`forker remove` 只删除 `<!-- forker:start -->` 与 `<!-- forker:end -->` 之间的内容（保留项目原有 `AGENTS.md` 内容；若移除后为空文件则一并删除），只移除与当前内置版本一致的技能入口和 Cursor 规则。若旧版本曾安装 `CLAUDE.md` 标记区块或 `.claude/skills/`，也会一并安全清理。自定义文件、已修改的模板和无法按默认配置重建的 `.fork/` 会保留。
 
 ### 6. 日常本地校验命令
 

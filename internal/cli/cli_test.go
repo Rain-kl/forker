@@ -92,14 +92,13 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 	// real init with flexible flag order (target before flags)
 	out.Reset()
 	errBuf.Reset()
-	code = Run([]string{"init", repo, "--claude", "--cursor", "--extension-root", "custom/"}, &out, &errBuf)
+	code = Run([]string{"init", repo, "--cursor", "--extension-root", "custom/"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init failed: %s", errBuf.String())
 	}
 
 	for _, rel := range []string{
 		"AGENTS.md",
-		"CLAUDE.md",
 		".cursor/rules/forker.mdc",
 		".fork/manifest.yaml",
 		".fork/ledger.yaml",
@@ -109,10 +108,14 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 		".fork/contracts/feature-contract.template.md",
 		".agents/skills/upstream-analysis/SKILL.md",
 		".agents/skills/patch-retirement/SKILL.md",
-		".claude/skills/semantic-conflict-review/SKILL.md",
 	} {
 		if _, err := os.Stat(filepath.Join(repo, rel)); err != nil {
 			t.Fatalf("expected %s to exist: %v", rel, err)
+		}
+	}
+	for _, absent := range []string{"CLAUDE.md", ".claude"} {
+		if _, err := os.Stat(filepath.Join(repo, absent)); !os.IsNotExist(err) {
+			t.Fatalf("did not expect %s to be created", absent)
 		}
 	}
 
@@ -440,6 +443,10 @@ func TestInitAndRemovePreserveExistingAgentsAndUserFiles(t *testing.T) {
 		strings.Contains(string(restoredAgents), MarkerEnd) {
 		t.Fatalf("AGENTS.md not cleanly restored:\n%s", string(restoredAgents))
 	}
+	// Ensure existing CLAUDE.md is completely untouched by init/remove when it has no Forker markers.
+	if _, err := os.Stat(filepath.Join(repo, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("init must not create .claude/, got err=%v", err)
+	}
 	restoredClaude, _ := os.ReadFile(filepath.Join(repo, "CLAUDE.md"))
 	if string(restoredClaude) != origClaude {
 		t.Fatalf("CLAUDE.md mismatch:\ngot:  %q\nwant: %q", string(restoredClaude), origClaude)
@@ -450,7 +457,7 @@ func TestInitAndRemovePreserveExistingAgentsAndUserFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/upstream-analysis")); !os.IsNotExist(err) {
 		t.Fatalf("forker skill should be removed")
 	}
-	for _, gone := range []string{".cursor", ".claude", ".fork"} {
+	for _, gone := range []string{".cursor", ".fork"} {
 		if _, err := os.Stat(filepath.Join(repo, gone)); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be removed/pruned", gone)
 		}
@@ -592,22 +599,27 @@ func TestUpgradeRemovesOldCommitWorkflowAndPreservesState(t *testing.T) {
 	}
 	initSHA := runGit(t, repo, "rev-parse", "HEAD")
 
-	// 2. Simulate an old removed skill recorded in both the old commit and version.json.
+	// 2. Simulate an old removed skill AND legacy CLAUDE.md marker block + .claude/skills/ from older Forker.
 	legacyRel := ".agents/skills/legacy-removed-skill/SKILL.md"
 	legacyBody := "---\nname: legacy-removed-skill\n---\nold skill\n"
+	legacyClaudeSkill := ".claude/skills/legacy-claude-skill/SKILL.md"
+	legacyClaudeBody := "---\nname: legacy-claude-skill\n---\nold claude skill\n"
 	writeFile(t, filepath.Join(repo, legacyRel), legacyBody)
+	writeFile(t, filepath.Join(repo, legacyClaudeSkill), legacyClaudeBody)
+	writeFile(t, filepath.Join(repo, "CLAUDE.md"), origClaude+"\n<!-- forker:start -->\n@AGENTS.md\n<!-- forker:end -->\n")
 	rec, err := loadInstallRecord(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec.ManagedFiles = append(rec.ManagedFiles, legacyRel)
+	rec.ManagedFiles = append(rec.ManagedFiles, legacyRel, legacyClaudeSkill)
 	rec.Files[legacyRel] = sha256Tag([]byte(legacyBody))
+	rec.Files[legacyClaudeSkill] = sha256Tag([]byte(legacyClaudeBody))
 	recBytes, err := marshalInstallRecord(*rec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(repo, VersionFileRel), string(recBytes))
-	runGit(t, repo, "add", "--", legacyRel, VersionFileRel)
+	runGit(t, repo, "add", "--", legacyRel, legacyClaudeSkill, "CLAUDE.md", VersionFileRel)
 	runGit(t, repo, "commit", "--amend", "--no-edit")
 	initSHA = runGit(t, repo, "rev-parse", "HEAD")
 
@@ -694,14 +706,17 @@ patches:
 		t.Fatalf("upstream AGENTS.md content must be preserved:\n%s", string(gotAgents))
 	}
 	gotClaude, _ := os.ReadFile(filepath.Join(repo, "CLAUDE.md"))
-	if !strings.HasPrefix(string(gotClaude), origClaude) || !strings.Contains(string(gotClaude), MarkerStart) {
-		t.Fatalf("upstream CLAUDE.md content must be preserved:\n%s", string(gotClaude))
+	if string(gotClaude) != origClaude {
+		t.Fatalf("legacy Forker block should be stripped while preserving upstream CLAUDE.md:\ngot:  %q\nwant: %q", string(gotClaude), origClaude)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy .claude/ to be removed and pruned on upgrade")
 	}
 	newRec, err := loadInstallRecord(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if newRec.ForkerVersion != "0.2.0-new" || !newRec.Claude || !newRec.Cursor {
+	if newRec.ForkerVersion != "0.2.0-new" || !newRec.Cursor {
 		t.Fatalf("unexpected upgraded version record: %+v", newRec)
 	}
 	upgradeMsg := runGit(t, repo, "log", "-n", "1", "--format=%B")

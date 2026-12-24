@@ -84,7 +84,7 @@ func printHelp(w io.Writer) {
 
 示例:
   forker init                         # 在当前 Fork 仓库一键初始化并自动提交
-  forker init --claude --cursor       # 额外生成 CLAUDE.md、.claude/skills/ 与 Cursor 规则
+  forker init --cursor                # 额外生成 Cursor 规则（.cursor/rules/forker.mdc）
   forker upgrade --dry-run            # 预览将删除的旧工作流与新版本覆盖范围
   forker upgrade                      # 升级已初始化的项目并自动提交
   forker remove --dry-run             # 预览移除操作，不修改文件
@@ -95,7 +95,7 @@ func printHelp(w io.Writer) {
 }
 
 // reorderArgs moves flags before positional arguments so users can write
-// either `forker init --claude ./repo` or `forker init ./repo --claude`.
+// either `forker init --cursor ./repo` or `forker init ./repo --cursor`.
 func reorderArgs(args []string, valueFlags map[string]bool) []string {
 	var flags []string
 	var pos []string
@@ -157,9 +157,8 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fsFlags.SetOutput(stderr)
 	upstream := fsFlags.String("upstream", "", "显式指定上游基准（如 upstream/main），默认自动探测")
 	extRoot := fsFlags.String("extension-root", "fork/", "定制代码隔离目录约定（默认 fork/）")
-	withClaude := fsFlags.Bool("claude", false, "同时生成 CLAUDE.md (@AGENTS.md) 与 .claude/skills/")
 	withCursor := fsFlags.Bool("cursor", false, "同时生成 .cursor/rules/forker.mdc")
-	allAgents := fsFlags.Bool("all-agents", false, "同时启用 Claude Code 与 Cursor 适配文件")
+	allAgents := fsFlags.Bool("all-agents", false, "同时生成额外工具适配文件（目前含 Cursor 规则）")
 	minimal := fsFlags.Bool("minimal", false, "仅生成 AGENTS.md 与 .fork/，不写入 skills/")
 	dryRun := fsFlags.Bool("dry-run", false, "预览将创建的文件，不实际写入")
 	force := fsFlags.Bool("force", false, "覆盖同名模板和技能，保留已有清单、台账与门禁")
@@ -385,15 +384,6 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	if !*minimal {
 		steps = append(steps, func() error { return installSkills(".agents/skills") })
 	}
-	if *withClaude || *allAgents {
-		claudeAbs := filepath.Join(repo, "CLAUDE.md")
-		if !*updateSkills {
-			steps = append(steps, func() error { return writeManagedFile(claudeAbs, "CLAUDE.md", "@"+agentsRel) })
-		}
-		if !*minimal {
-			steps = append(steps, func() error { return installSkills(".claude/skills") })
-		}
-	}
 	if !*updateSkills && (*withCursor || *allAgents) {
 		steps = append(steps, func() error { return writeBytes(".cursor/rules/forker.mdc", []byte(cursorBody)) })
 	}
@@ -428,7 +418,6 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 				UpstreamRemote: det.Remote,
 				UpstreamBranch: det.Branch,
 				ExtensionRoot:  er,
-				Claude:         *withClaude || *allAgents,
 				Cursor:         *withCursor || *allAgents,
 				Minimal:        *minimal,
 				ManagedFiles:   managedList,
@@ -523,9 +512,8 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 	fsFlags.SetOutput(stderr)
 	upstream := fsFlags.String("upstream", "", "覆盖上游基准（默认沿用 .fork/version.json）")
 	extRoot := fsFlags.String("extension-root", "", "覆盖隔离目录约定（默认沿用 .fork/version.json）")
-	withClaude := fsFlags.Bool("claude", false, "启用/保留 CLAUDE.md 与 .claude/skills/")
 	withCursor := fsFlags.Bool("cursor", false, "启用/保留 .cursor/rules/forker.mdc")
-	allAgents := fsFlags.Bool("all-agents", false, "同时启用 Claude Code 与 Cursor 适配文件")
+	allAgents := fsFlags.Bool("all-agents", false, "启用额外工具适配文件（目前含 Cursor 规则）")
 	minimal := fsFlags.Bool("minimal", false, "升级为精简模式（移除已安装 skills/，仅保留规则与 .fork/）")
 	dryRun := fsFlags.Bool("dry-run", false, "预览将删除与重写的文件，不实际落盘")
 	force := fsFlags.Bool("force", false, "同版本强制重装，并覆盖已被本地修改的托管工作流文件")
@@ -574,10 +562,6 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Inherit previous install options unless explicitly overridden.
-	useClaude := oldRec.Claude
-	if explicitFlags["claude"] || explicitFlags["all-agents"] {
-		useClaude = *withClaude || *allAgents
-	}
 	useCursor := oldRec.Cursor
 	if explicitFlags["cursor"] || explicitFlags["all-agents"] {
 		useCursor = *withCursor || *allAgents
@@ -704,13 +688,6 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "错误: %v\n", err)
 		return 1
 	}
-	if useClaude {
-		claudeAbs := filepath.Join(repo, "CLAUDE.md")
-		if err := planMarker(claudeAbs, "CLAUDE.md", "@"+agentsRel); err != nil {
-			fmt.Fprintf(stderr, "错误: %v\n", err)
-			return 1
-		}
-	}
 
 	// Prepare the full new managed file map before touching disk.
 	newManaged := map[string][]byte{}
@@ -748,9 +725,6 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		skillRoots := []string{".agents/skills"}
-		if useClaude {
-			skillRoots = append(skillRoots, ".claude/skills")
-		}
 		for _, root := range skillRoots {
 			for _, name := range skillNames {
 				srcRoot := "skills/" + name
@@ -844,13 +818,35 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 		touched = append(touched, mp.rel)
 	}
 
+	// Migrate away from legacy CLAUDE.md Forker marker block if present.
+	legacyClaudeAbs := filepath.Join(repo, "CLAUDE.md")
+	if existsAny(legacyClaudeAbs) && checkWritePath(repo, legacyClaudeAbs) == nil {
+		if raw, err := os.ReadFile(legacyClaudeAbs); err == nil {
+			if next, status, mErr := removeMarkerBlock(string(raw)); mErr == nil {
+				switch status {
+				case markerDeleted:
+					if !*dryRun {
+						_ = os.Remove(legacyClaudeAbs)
+					}
+					removed = append(removed, "CLAUDE.md")
+					touched = append(touched, "CLAUDE.md")
+				case markerRemoved:
+					if !*dryRun {
+						_ = os.WriteFile(legacyClaudeAbs, []byte(next), 0o644)
+					}
+					written = append(written, "CLAUDE.md（已移除旧版 Forker 标记区块）")
+					touched = append(touched, "CLAUDE.md")
+				}
+			}
+		}
+	}
+
 	newRec := InstallRecord{
 		SchemaVersion:  versionSchema,
 		ForkerVersion:  Version,
 		UpstreamRemote: det.Remote,
 		UpstreamBranch: det.Branch,
 		ExtensionRoot:  er,
-		Claude:         useClaude,
 		Cursor:         useCursor,
 		Minimal:        useMinimal,
 		ManagedFiles:   newManagedPaths,

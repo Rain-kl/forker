@@ -13,8 +13,6 @@ delta_policy:
     - .agents/skills/
     - AGENTS.md
     - agents.md
-    - .claude/skills/
-    - CLAUDE.md
     - .cursor/rules/forker.mdc
 
 gates:

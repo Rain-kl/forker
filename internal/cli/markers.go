@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	// MarkerStart marks the beginning of Forker's managed section in AGENTS.md / CLAUDE.md.
+	// MarkerStart marks the beginning of Forker's managed section in AGENTS.md.
 	MarkerStart = "<!-- forker:start -->"
-	// MarkerEnd marks the end of Forker's managed section in AGENTS.md / CLAUDE.md.
+	// MarkerEnd marks the end of Forker's managed section in AGENTS.md.
 	MarkerEnd = "<!-- forker:end -->"
 )
 

@@ -121,8 +121,6 @@ delta_policy:
     - .agents/skills/
     - AGENTS.md
     - agents.md
-    - .claude/skills/
-    - CLAUDE.md
     - .cursor/rules/forker.mdc
 gates:
   - name: syntax        # 冲突标记检查 + 语言语法解析检查
@@ -151,7 +149,7 @@ gates:
 ## 5. 已有项目升级
 
 1. 在独立分支检查现有状态，先保留本地定制。v1 清单仍可读取并产生告警。迁到 v2 时按实际行为补齐等级、依赖、接入点和验证步骤，再改版本号。不要为通过校验虚构审批人。
-2. 核对 `fork.upstream_remote`、`fork.upstream_branch`、`fork.extension_root` 与 `gates.yaml` 的 `extension_roots`。旧版自定义隔离目录和 Claude、Cursor 文件可能未反映在门禁中。按项目实际配置调整，避免直接豁免整个上游代码目录。
+2. 核对 `fork.upstream_remote`、`fork.upstream_branch`、`fork.extension_root` 与 `gates.yaml` 的 `extension_roots`。旧版自定义隔离目录和 Cursor 文件可能未反映在门禁中。按项目实际配置调整，避免直接豁免整个上游代码目录。
 3. 旧版初始化曾把短共同祖先写入 `last_synced_sha`。没有完整验收记录时，保留原文件的历史，把推断值核实后作为 `fork.base_ref`，清空无依据的验收指针。历史记录缺少验证证据时先复核，保留原记录和更正说明。旧短 SHA 可通过 `git rev-parse --verify <sha>^{commit}` 解析后核对。
 4. 清单和门禁继续使用 v2。旧 v2 台账可保留历史并在新轮同时填写 `checks` 和 `features`，新轮按增强规则检查。若最近完成轮缺少这两组证据，严格模式会阻断。旧轮涉及取舍仍须有真实决定出处。仅当全部已完成记录满足新要求时才切换台账版本号，不得补造证据。
 5. 运行 `forker validate-manifest`、`forker delta`、`forker check-diff --strict` 和 `forker sync-plan --json`。核对每个新错误及告警，再决定是否执行同步。升级技能和重新初始化均不会自动迁移台账。

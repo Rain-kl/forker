@@ -18,7 +18,7 @@ var (
 	ValidStatuses        = []string{"active", "candidate_retire", "upstreamed", "retired"}
 	ActiveStatuses       = map[string]bool{"active": true, "candidate_retire": true}
 	ValidRules           = []string{"MUST", "MUST_NOT"}
-	DefaultExtRoots      = []string{"fork/", "extensions/", ".fork/", ".agents/skills/", "AGENTS.md", "agents.md", ".claude/skills/", "CLAUDE.md", ".cursor/rules/forker.mdc"}
+	DefaultExtRoots      = []string{"fork/", "extensions/", ".fork/", ".agents/skills/", "AGENTS.md", "agents.md", ".cursor/rules/forker.mdc"}
 )
 
 const (
