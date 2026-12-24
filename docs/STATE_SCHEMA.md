@@ -39,6 +39,8 @@ target-fork-repo/
 |---|---|---|---|
 | `id` | `str` | 是 | 唯一短横线标识（如 `sso-enforcement`） |
 | `title` | `str` | 是 | 简短中文/英文标题 |
+| `kind` | `enum` | 推荐 | `feature \| workaround \| bugfix \| ops`（区分目标新功能与临时修复/绕过，便于同步时决定是否优先切回上游） |
+| `solves` | `str` | 推荐 | 一句话写明原本要解决的用户体验或故障问题（同步时优先对账问题是否仍存在，而非死守旧实现） |
 | `level` | `enum` | 是 | 侵入等级：`L0 \| L1 \| L2 \| L3 \| L4 \| L5` |
 | `extension_point` | `enum` | 否 | `config \| plugin \| hook \| middleware \| adapter \| wrapper \| seam \| core_patch \| rewrite` |
 | `status` | `enum` | 是 | `active \| candidate_retire \| upstreamed \| retired` |

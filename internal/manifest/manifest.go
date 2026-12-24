@@ -14,6 +14,7 @@ import (
 
 var (
 	ValidLevels          = []string{"L0", "L1", "L2", "L3", "L4", "L5"}
+	ValidKinds           = []string{"feature", "workaround", "bugfix", "ops"}
 	ValidExtensionPoints = []string{"config", "plugin", "hook", "middleware", "adapter", "wrapper", "seam", "core_patch", "rewrite"}
 	ValidStatuses        = []string{"active", "candidate_retire", "upstreamed", "retired"}
 	ActiveStatuses       = map[string]bool{"active": true, "candidate_retire": true}
@@ -242,6 +243,16 @@ func Validate(data map[string]any, repo, path string) ValidationResult {
 			seenIDs[pid] = true
 		}
 
+		if rawKind, exists := p["kind"]; exists && rawKind != nil {
+			if !contains(ValidKinds, asString(rawKind)) {
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: kind 必须为 %v 之一，当前为: %v", label, ValidKinds, rawKind))
+			}
+		}
+		if rawSolves, exists := p["solves"]; exists && rawSolves != nil {
+			if strings.TrimSpace(asString(rawSolves)) == "" {
+				res.Errors = append(res.Errors, label+": solves 必须为非空字符串。")
+			}
+		}
 		if strings.TrimSpace(asString(p["title"])) == "" {
 			res.Errors = append(res.Errors, label+": title 必须为非空字符串。")
 		}

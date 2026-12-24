@@ -10,6 +10,8 @@ patches: []
 # 添加第一条时将上方 patches: [] 改为 patches: 再取消条目注释。
 #  - id: custom-auth-hook
 #    title: 为新增登录入口接入企业 SSO 校验
+#    kind: feature                     # feature | workaround | bugfix | ops（区分新能力与临时绕过）
+#    solves: 上游不支持企业 SSO，用户需要统一单点登录。
 #    level: L3                         # L0 | L1 | L2 | L3 | L4 | L5
 #    extension_point: seam             # config | plugin | hook | middleware | adapter | wrapper | seam | core_patch | rewrite
 #    status: active                    # active | candidate_retire | upstreamed | retired
