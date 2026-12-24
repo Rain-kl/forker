@@ -81,19 +81,31 @@ your-fork/
 常用可选参数：
 
 ```bash
-forker init --claude                 # 额外生成 CLAUDE.md (@AGENTS.md) 与 .claude/skills/
+forker init --claude                 # 额外在 CLAUDE.md 写入引用区块并安装 .claude/skills/
 forker init --cursor                 # 额外生成 .cursor/rules/forker.mdc
 forker init --all-agents             # 一次适配 Codex / OpenCode / Antigravity / Claude Code / Cursor
-forker init --minimal                # 仅生成 AGENTS.md 与 .fork/（不往目标仓库写入 skills/）
+forker init --minimal                # 仅写入 AGENTS.md 区块与 .fork/（不往目标仓库写入 skills/）
 forker init --extension-root custom/ # 自定义定制代码隔离目录（默认 fork/）
 forker init --upstream upstream/main # 显式指定上游基准（默认自动探测 upstream remote）
 forker init --dry-run                # 仅预览，不写入磁盘
 forker init --update-skills --dry-run # 预览仅刷新同名内置技能，可加 --claude
 ```
 
-> `forker init` 不会误把 `origin` 当成 `upstream`（因为 Fork 项目的 `origin` 通常是你自己的仓库）。若未配置 `upstream`，请先核实仓库地址、跟踪分支和本地引用。
+> - `AGENTS.md`（若项目已有则复用现有 `AGENTS.md`/`agents.md`）与 `CLAUDE.md` 均使用 `<!-- forker:start -->` / `<!-- forker:end -->` 标记包裹，**不会覆盖项目原有内容**；传 `--force` 也仅更新标记区块内部。
+> - `forker init` 不会误把 `origin` 当成 `upstream`（因为 Fork 项目的 `origin` 通常是你自己的仓库）。若未配置 `upstream`，请先核实仓库地址、跟踪分支和本地引用。
 
-### 3. 日常本地校验命令
+### 3. 安全卸载 / 移除
+
+```bash
+forker remove --dry-run              # 预览将删除和修改的内容
+forker remove                        # 移除标记区块、Forker Skills 与未写入数据的 .fork/
+forker remove --keep-state           # 始终保留 .fork/ 目录
+forker remove --purge                # 连同包含定制记录的 .fork/ 一并删除
+```
+
+`forker remove` 只删除 `<!-- forker:start -->` 与 `<!-- forker:end -->` 之间的内容（保留项目原有 `AGENTS.md`/`CLAUDE.md` 内容；若移除后为空文件则一并删除），只移除与当前内置版本一致的技能入口和 Cursor 规则。自定义文件、已修改的模板和无法按默认配置重建的 `.fork/` 会保留。
+
+### 4. 日常本地校验命令
 
 ```bash
 forker skills                        # 查看内置 10 个全生命周期 Skills
@@ -135,7 +147,7 @@ forker check-diff --strict --sync-plan "$plan"
 
 ### 已有项目升级
 
-先查看 [状态兼容说明](docs/STATE_SCHEMA.md#5-已有项目升级)。`forker init --update-skills` 会覆盖同名内置技能入口，请先检查本地定制。`init --force` 会刷新同名技能及模板，保留已有 AGENTS.md、CLAUDE.md、manifest、ledger 和 gates。已有项目需将新规则合入自己的指引。升级后对照项目的真实上游和隔离目录核对这些文件。
+先查看 [状态兼容说明](docs/STATE_SCHEMA.md#5-已有项目升级)。`forker init --update-skills` 会覆盖同名内置技能入口，请先检查本地定制。它保留其他文件和规则区块。`init --force` 会刷新托管规则区块、同名技能及模板，保留已有 manifest、ledger 和 gates。升级后对照项目的真实上游和隔离目录核对这些文件。
 
 ---
 

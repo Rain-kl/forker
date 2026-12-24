@@ -34,6 +34,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "init":
 		return cmdInit(rest, stdout, stderr)
+	case "remove", "uninstall":
+		return cmdRemove(rest, stdout, stderr)
 	case "skills":
 		return cmdSkills(rest, stdout, stderr)
 	case "validate-manifest":
@@ -67,6 +69,7 @@ func printHelp(w io.Writer) {
 
 命令:
   init [target]       一键初始化 AGENTS.md、.fork/ 与 .agents/skills/（默认当前目录）
+  remove [target]     安全移除 Forker 安装的标记区块、skills 与未写入数据的 .fork/
   skills              列出内置的 Fork 全生命周期 Skills
   validate-manifest   校验 .fork/manifest.yaml 结构与 L0–L5 规则
   delta               审计 Fork 相对上游基准的差异与未登记修改
@@ -79,6 +82,8 @@ func printHelp(w io.Writer) {
 示例:
   forker init                         # 在当前 Fork 仓库一键初始化
   forker init --claude --cursor       # 额外生成 CLAUDE.md、.claude/skills/ 与 Cursor 规则
+  forker remove --dry-run             # 预览移除操作，不修改文件
+  forker remove                       # 安全移除（若 .fork/ 含定制记录则默认保留）
   forker delta                        # 审计相对上游基准的差异
   forker check-diff --strict          # 提交前严格校验
   forker check-diff --strict --sync-plan <计划.json>  # 核对同步前后的能力与验收证据`)
@@ -197,6 +202,45 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	var updated []string
 	var skipped []string
 
+	writeManagedFile := func(dst string, rel, body string) error {
+		if err := checkWritePath(repo, dst); err != nil {
+			return err
+		}
+		existed := existsAny(dst)
+		existing := ""
+		if existed {
+			raw, err := os.ReadFile(dst)
+			if err != nil {
+				return err
+			}
+			existing = string(raw)
+		}
+		next, status, err := upsertMarkerBlock(existing, body, existed, *force)
+		if err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
+		}
+		switch status {
+		case markerSkipped:
+			skipped = append(skipped, rel+"（已含 Forker 标记区块）")
+			return nil
+		case markerCreated:
+			created = append(created, rel)
+		case markerAppended:
+			updated = append(updated, rel+"（已追加 Forker 标记区块，保留原有内容）")
+		case markerUpdated:
+			updated = append(updated, rel+"（已更新 Forker 标记区块，保留原有内容）")
+		}
+		if !*dryRun {
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, []byte(next), 0o644); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	writeBytes := func(dstRel string, data []byte) error {
 		dst := filepath.Join(repo, filepath.FromSlash(dstRel))
 		state := dstRel == ".fork/manifest.yaml" || dstRel == ".fork/ledger.yaml" || dstRel == ".fork/gates.yaml"
@@ -213,8 +257,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		rules := dstRel == "AGENTS.md" || dstRel == "CLAUDE.md"
-		if existed && (state || rules || (!*force && !*updateSkills)) {
+		if existed && (state || (!*force && !*updateSkills)) {
 			skipped = append(skipped, dstRel)
 			return nil
 		}
@@ -245,6 +288,18 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		return writeBytes(dstRel, raw)
 	}
 
+	writeEmbeddedManaged := func(srcPath, dstAbs, dstRel string, patch bool) error {
+		raw, err := fs.ReadFile(forker.Assets, srcPath)
+		if err != nil {
+			return fmt.Errorf("缺少内置模板 %s: %w", srcPath, err)
+		}
+		body := string(raw)
+		if patch {
+			body = replacer.Replace(body)
+		}
+		return writeManagedFile(dstAbs, dstRel, body)
+	}
+
 	installSkills := func(dstRootRel string) error {
 		names, err := listEmbeddedSkills()
 		if err != nil {
@@ -268,8 +323,9 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		return nil
 	}
 
+	agentsAbs, agentsRel := resolveAgentsFilePath(repo)
 	steps := []func() error{
-		func() error { return writeEmbedded("templates/AGENTS.fork.md", "AGENTS.md", true) },
+		func() error { return writeEmbeddedManaged("templates/AGENTS.fork.md", agentsAbs, agentsRel, true) },
 		func() error { return writeEmbedded("templates/.fork/manifest.yaml", ".fork/manifest.yaml", true) },
 		func() error { return writeEmbedded("templates/.fork/ledger.yaml", ".fork/ledger.yaml", true) },
 		func() error { return writeEmbedded("templates/.fork/gates.yaml", ".fork/gates.yaml", true) },
@@ -300,8 +356,9 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		steps = append(steps, func() error { return installSkills(".agents/skills") })
 	}
 	if *withClaude || *allAgents {
+		claudeAbs := filepath.Join(repo, "CLAUDE.md")
 		if !*updateSkills {
-			steps = append(steps, func() error { return writeBytes("CLAUDE.md", []byte("@AGENTS.md\n")) })
+			steps = append(steps, func() error { return writeManagedFile(claudeAbs, "CLAUDE.md", "@"+agentsRel) })
 		}
 		if !*minimal {
 			steps = append(steps, func() error { return installSkills(".claude/skills") })
@@ -359,6 +416,284 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func cmdRemove(args []string, stdout, stderr io.Writer) int {
+	fsFlags := flag.NewFlagSet("remove", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+	purge := fsFlags.Bool("purge", false, "连同包含定制记录的 .fork/ 目录一并删除")
+	keepState := fsFlags.Bool("keep-state", false, "始终保留 .fork/ 目录")
+	dryRun := fsFlags.Bool("dry-run", false, "预览将删除或修改的内容，不实际落盘")
+
+	ordered := reorderArgs(args, map[string]bool{})
+	if err := fsFlags.Parse(ordered); err != nil {
+		return 2
+	}
+	if *purge && *keepState {
+		fmt.Fprintln(stderr, "错误: --purge 与 --keep-state 不能同时使用")
+		return 2
+	}
+
+	target := "."
+	if fsFlags.NArg() > 0 {
+		target = fsFlags.Arg(0)
+	}
+	repo, err := filepath.Abs(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: 无法解析目标路径 %s: %v\n", target, err)
+		return 1
+	}
+	if info, err := os.Stat(repo); err != nil || !info.IsDir() {
+		fmt.Fprintf(stderr, "错误: 目标目录不存在: %s\n", repo)
+		return 1
+	}
+
+	var deleted []string
+	var updated []string
+	var preserved []string
+	var warnings []string
+
+	removeManagedFile := func(absPath, rel string) {
+		if !existsAny(absPath) {
+			return
+		}
+		if err := checkWritePath(repo, absPath); err != nil {
+			preserved = append(preserved, rel+"（符号链接或不可读）")
+			return
+		}
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("读取失败 %s: %v", rel, err))
+			return
+		}
+		next, status, err := removeMarkerBlock(string(raw))
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", rel, err))
+			preserved = append(preserved, rel+"（标记异常，未修改）")
+			return
+		}
+		switch status {
+		case markerAbsent:
+			return
+		case markerDeleted:
+			if !*dryRun {
+				if err := os.Remove(absPath); err != nil {
+					warnings = append(warnings, fmt.Sprintf("删除失败 %s: %v", rel, err))
+					return
+				}
+			}
+			deleted = append(deleted, rel)
+		case markerRemoved:
+			if !*dryRun {
+				if err := os.WriteFile(absPath, []byte(next), 0o644); err != nil {
+					warnings = append(warnings, fmt.Sprintf("写入失败 %s: %v", rel, err))
+					return
+				}
+			}
+			updated = append(updated, rel+"（已移除 Forker 标记区块，保留原有内容）")
+		}
+	}
+
+	pruneIfEmpty := func(dirRel string) {
+		dirAbs := filepath.Join(repo, filepath.FromSlash(dirRel))
+		if !existsAny(dirAbs) {
+			return
+		}
+		if *dryRun {
+			return
+		}
+		entries, err := os.ReadDir(dirAbs)
+		if err == nil && len(entries) == 0 {
+			if os.Remove(dirAbs) == nil {
+				deleted = append(deleted, dirRel+"/")
+			}
+		}
+	}
+
+	// 1. Remove managed marker blocks in AGENTS.md (or agents.md) and CLAUDE.md
+	agentsAbs, agentsRel := resolveAgentsFilePath(repo)
+	removeManagedFile(agentsAbs, agentsRel)
+	removeManagedFile(filepath.Join(repo, "CLAUDE.md"), "CLAUDE.md")
+
+	// 2. Remove Cursor rule created by Forker
+	cursorRule := filepath.Join(repo, ".cursor", "rules", "forker.mdc")
+	if existsAny(cursorRule) && !sameFile(repo, cursorRule, []byte(cursorBody)) {
+		preserved = append(preserved, ".cursor/rules/forker.mdc（内容有差异）")
+	} else if existsAny(cursorRule) {
+		if !*dryRun {
+			if err := os.Remove(cursorRule); err != nil {
+				warnings = append(warnings, fmt.Sprintf("删除失败 .cursor/rules/forker.mdc: %v", err))
+			} else {
+				deleted = append(deleted, ".cursor/rules/forker.mdc")
+			}
+		} else {
+			deleted = append(deleted, ".cursor/rules/forker.mdc")
+		}
+		pruneIfEmpty(".cursor/rules")
+		pruneIfEmpty(".cursor")
+	}
+
+	// 3. Remove only Forker-bundled skills from .agents/skills and .claude/skills
+	skillNames, err := listEmbeddedSkills()
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+	for _, rootPair := range [][2]string{
+		{".agents/skills", ".agents"},
+		{".claude/skills", ".claude"},
+	} {
+		skillsRootRel, parentRel := rootPair[0], rootPair[1]
+		removedAny := false
+		for _, name := range skillNames {
+			rel := skillsRootRel + "/" + name
+			abs := filepath.Join(repo, filepath.FromSlash(rel))
+			if !existsAny(abs) {
+				continue
+			}
+			entry := filepath.Join(abs, "SKILL.md")
+			bundled, err := fs.ReadFile(forker.Assets, "skills/"+name+"/SKILL.md")
+			if err != nil || !sameFile(repo, entry, bundled) {
+				preserved = append(preserved, rel+"（技能内容有差异）")
+				continue
+			}
+			if !*dryRun {
+				if err := os.Remove(entry); err != nil {
+					warnings = append(warnings, fmt.Sprintf("删除失败 %s: %v", rel, err))
+					continue
+				}
+			}
+			removedAny = true
+			deleted = append(deleted, rel+"/SKILL.md")
+			pruneIfEmpty(rel)
+		}
+		if removedAny {
+			pruneIfEmpty(skillsRootRel)
+			pruneIfEmpty(parentRel)
+		}
+	}
+
+	// 4. Handle .fork/ governance state safely
+	forkDir := filepath.Join(repo, ".fork")
+	if existsAny(forkDir) {
+		switch {
+		case *keepState:
+			preserved = append(preserved, ".fork/（已指定 --keep-state）")
+		case *purge:
+			if !*dryRun {
+				if err := os.RemoveAll(forkDir); err != nil {
+					warnings = append(warnings, fmt.Sprintf("删除失败 .fork/: %v", err))
+				} else {
+					deleted = append(deleted, ".fork/")
+				}
+			} else {
+				deleted = append(deleted, ".fork/")
+			}
+		default:
+			userData, reason := detectForkUserData(forkDir)
+			if userData {
+				preserved = append(preserved, fmt.Sprintf(".fork/（%s；传 --purge 可一并删除）", reason))
+			} else {
+				if !*dryRun {
+					if err := os.RemoveAll(forkDir); err != nil {
+						warnings = append(warnings, fmt.Sprintf("删除失败 .fork/: %v", err))
+					} else {
+						deleted = append(deleted, ".fork/")
+					}
+				} else {
+					deleted = append(deleted, ".fork/")
+				}
+			}
+		}
+	}
+
+	header := "已完成移除"
+	if *dryRun {
+		header = "[DRY-RUN] 计划移除"
+	}
+	fmt.Fprintf(stdout, "%s: %s\n", header, repo)
+	if len(deleted) == 0 && len(updated) == 0 && len(preserved) == 0 && len(warnings) == 0 {
+		fmt.Fprintln(stdout, "未发现 Forker 安装的内容。")
+		return 0
+	}
+	if len(deleted) > 0 {
+		if *dryRun {
+			fmt.Fprintln(stdout, "\n将删除:")
+		} else {
+			fmt.Fprintln(stdout, "\n已删除:")
+		}
+		for _, d := range deleted {
+			fmt.Fprintf(stdout, "  - %s\n", d)
+		}
+	}
+	if len(updated) > 0 {
+		if *dryRun {
+			fmt.Fprintln(stdout, "\n将更新:")
+		} else {
+			fmt.Fprintln(stdout, "\n已更新:")
+		}
+		for _, u := range updated {
+			fmt.Fprintf(stdout, "  ~ %s\n", u)
+		}
+	}
+	if len(preserved) > 0 {
+		fmt.Fprintln(stdout, "\n已保留:")
+		for _, p := range preserved {
+			fmt.Fprintf(stdout, "  = %s\n", p)
+		}
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(stderr, "  [WARN] %s\n", w)
+	}
+	if len(warnings) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func sameFile(repo, path string, want []byte) bool {
+	if checkWritePath(repo, path) != nil {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	got, err := os.ReadFile(path)
+	return err == nil && string(got) == string(want)
+}
+
+// Default removal is conservative: keep any state that cannot be recreated
+// byte for byte, including local gate settings, comments and older templates.
+func detectForkUserData(forkDir string) (bool, string) {
+	repo := filepath.Dir(forkDir)
+	values := templateValues(gitutil.DetectUpstream(repo, ""), "fork/")
+	err := filepath.WalkDir(forkDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(repo, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() && (rel == ".fork" || rel == ".fork/contracts" || rel == ".fork/reviews") {
+			return nil
+		}
+		src := "templates/" + rel
+		if strings.HasPrefix(rel, ".fork/reviews/") {
+			src = "templates/" + strings.TrimPrefix(rel, ".fork/")
+		}
+		raw, err := fs.ReadFile(forker.Assets, src)
+		if err != nil || !sameFile(repo, path, []byte(values.Replace(string(raw)))) {
+			return fmt.Errorf("%s 与当前默认模板不同", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return true, err.Error()
+	}
+	return false, ""
 }
 
 type skillMeta struct {

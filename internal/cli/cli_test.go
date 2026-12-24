@@ -368,6 +368,177 @@ func TestGlobMatching(t *testing.T) {
 	}
 }
 
+func TestInitAndRemovePreserveExistingAgentsAndUserFiles(t *testing.T) {
+	repo, _ := setupForkRepo(t)
+	origAgents := "# Upstream AGENTS\n\nFollow upstream coding style.\n"
+	origClaude := "# Upstream CLAUDE\n\nRun pytest before committing.\n"
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), origAgents)
+	writeFile(t, filepath.Join(repo, "CLAUDE.md"), origClaude)
+	writeFile(t, filepath.Join(repo, ".agents/skills/custom-user-skill/SKILL.md"), "---\nname: custom-user-skill\n---\n")
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", repo, "--all-agents"}, &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+
+	gotAgentsRaw, err := os.ReadFile(filepath.Join(repo, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAgents := string(gotAgentsRaw)
+	if !strings.HasPrefix(gotAgents, origAgents) {
+		t.Fatalf("existing AGENTS.md content was modified or overwritten:\n%s", gotAgents)
+	}
+	if !strings.Contains(gotAgents, MarkerStart) || !strings.Contains(gotAgents, MarkerEnd) {
+		t.Fatalf("expected marker block in AGENTS.md")
+	}
+
+	// Add trailing user section after the marker block and ensure --force updates only the block
+	trailing := "\n## Local Team Note\n\nDo not lose this line.\n"
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), gotAgents+trailing)
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"init", repo, "--all-agents", "--force", "--extension-root", "custom/"}, &out, &errBuf); code != 0 {
+		t.Fatalf("init --force failed: %s", errBuf.String())
+	}
+	afterForceRaw, _ := os.ReadFile(filepath.Join(repo, "AGENTS.md"))
+	afterForce := string(afterForceRaw)
+	if !strings.HasPrefix(afterForce, origAgents) || !strings.Contains(afterForce, "Do not lose this line.") {
+		t.Fatalf("init --force lost surrounding user content:\n%s", afterForce)
+	}
+	if !strings.Contains(afterForce, "`custom/`") {
+		t.Fatalf("expected updated extension root inside marker block:\n%s", afterForce)
+	}
+
+	// remove --dry-run does not modify anything
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"remove", repo, "--dry-run"}, &out, &errBuf); code != 0 {
+		t.Fatalf("remove --dry-run failed: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".cursor/rules/forker.mdc")); err != nil {
+		t.Fatalf("remove --dry-run should not delete cursor rule")
+	}
+
+	// Real remove restores upstream AGENTS.md & CLAUDE.md, keeps custom user skill, removes untouched .fork/
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"remove", repo}, &out, &errBuf); code != 0 {
+		t.Fatalf("remove failed: %s", errBuf.String())
+	}
+	restoredAgents, err := os.ReadFile(filepath.Join(repo, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(restoredAgents), "Follow upstream coding style.") ||
+		!strings.Contains(string(restoredAgents), "Do not lose this line.") ||
+		strings.Contains(string(restoredAgents), MarkerStart) ||
+		strings.Contains(string(restoredAgents), MarkerEnd) {
+		t.Fatalf("AGENTS.md not cleanly restored:\n%s", string(restoredAgents))
+	}
+	restoredClaude, _ := os.ReadFile(filepath.Join(repo, "CLAUDE.md"))
+	if string(restoredClaude) != origClaude {
+		t.Fatalf("CLAUDE.md mismatch:\ngot:  %q\nwant: %q", string(restoredClaude), origClaude)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/custom-user-skill/SKILL.md")); err != nil {
+		t.Fatalf("user skill should be preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/upstream-analysis")); !os.IsNotExist(err) {
+		t.Fatalf("forker skill should be removed")
+	}
+	for _, gone := range []string{".cursor", ".claude", ".fork"} {
+		if _, err := os.Stat(filepath.Join(repo, gone)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed/pruned", gone)
+		}
+	}
+}
+
+func TestRemoveDeletesStandaloneAgentsAndPreservesForkData(t *testing.T) {
+	repo, _ := setupForkRepo(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", repo}, &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+
+	// Add a patch record to .fork/manifest.yaml so remove preserves .fork/
+	writeFile(t, filepath.Join(repo, ".fork/manifest.yaml"), `schema_version: 2
+fork:
+  upstream_remote: upstream
+  upstream_branch: main
+patches:
+  - id: keep-me
+    title: Recorded patch
+    level: L2
+    status: active
+    load_bearing: true
+    rationale: User recorded work
+    touches:
+      files: [fork/**]
+    constraints:
+      - rule: MUST
+        text: Keep behavior
+`)
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"remove", repo}, &out, &errBuf); code != 0 {
+		t.Fatalf("remove failed: %s", errBuf.String())
+	}
+	// Standalone AGENTS.md contained only Forker block -> deleted
+	if _, err := os.Stat(filepath.Join(repo, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected standalone AGENTS.md to be deleted")
+	}
+	// .agents/ pruned cleanly
+	if _, err := os.Stat(filepath.Join(repo, ".agents")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty .agents/ to be pruned")
+	}
+	// .fork/ preserved because manifest has patches
+	if _, err := os.Stat(filepath.Join(repo, ".fork/manifest.yaml")); err != nil {
+		t.Fatalf("expected .fork/ to be preserved when patches exist")
+	}
+
+	// --purge removes .fork/ too
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"remove", repo, "--purge"}, &out, &errBuf); code != 0 {
+		t.Fatalf("remove --purge failed: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".fork")); !os.IsNotExist(err) {
+		t.Fatalf("expected .fork/ to be removed with --purge")
+	}
+}
+
+func TestInitRejectsMalformedMarkers(t *testing.T) {
+	tmp := t.TempDir()
+	broken := "# Existing\n<!-- forker:start -->\nunclosed\n"
+	writeFile(t, filepath.Join(tmp, "AGENTS.md"), broken)
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", tmp, "--minimal"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected init failure on malformed markers, got %d", code)
+	}
+	got, _ := os.ReadFile(filepath.Join(tmp, "AGENTS.md"))
+	if string(got) != broken {
+		t.Fatalf("malformed AGENTS.md should not be mutated")
+	}
+}
+
+func TestRemoveKeepStateFlag(t *testing.T) {
+	repo, _ := setupForkRepo(t)
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", repo, "--minimal"}, &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"remove", repo, "--keep-state"}, &out, &errBuf); code != 0 {
+		t.Fatalf("remove --keep-state failed: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".fork/manifest.yaml")); err != nil {
+		t.Fatalf("expected .fork/ to remain with --keep-state")
+	}
+}
+
 func TestSyncPlanSeparatesCandidateBackportAndFullSync(t *testing.T) {
 	repo, bare := setupForkRepo(t)
 	seed := filepath.Join(filepath.Dir(bare), "seed")

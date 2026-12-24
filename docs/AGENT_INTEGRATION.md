@@ -27,6 +27,8 @@ forker init --dry-run
 
 `forker init` 会自动检测目标仓库中的 `upstream` remote、默认分支和 `merge-base` SHA，在 `AGENTS.md` 与 `.fork/manifest.yaml` 写入探测结果，`.fork/ledger.yaml` 的 `last_synced_sha` 初始为空（不会误把 `origin` 当成 `upstream`）。
 
+`AGENTS.md` / `CLAUDE.md` 均以 `<!-- forker:start -->` 和 `<!-- forker:end -->` 标记包裹，已有内容不会被覆盖；执行 `forker remove` 可移除标记区块与内容一致的内置技能。已修改的状态默认保留，`--purge` 会删除整个 `.fork/`。
+
 ---
 
 只更新同名技能入口可用 `forker init --update-skills --dry-run` 预览，再去掉 `--dry-run` 执行。Claude 目录另加 `--claude`。该模式不更新规则文件和项目台账。核对宿主实际加载的规则及技能目录。
