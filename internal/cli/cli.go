@@ -34,6 +34,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "init":
 		return cmdInit(rest, stdout, stderr)
+	case "upgrade", "update":
+		return cmdUpgrade(rest, stdout, stderr)
 	case "remove", "uninstall":
 		return cmdRemove(rest, stdout, stderr)
 	case "skills":
@@ -69,6 +71,7 @@ func printHelp(w io.Writer) {
 
 命令:
   init [target]       一键初始化 AGENTS.md、.fork/ 与 .agents/skills/（默认当前目录）
+  upgrade [target]    依据 .fork/version.json 与当时提交清除旧工作流并升级到当前版本
   remove [target]     安全移除 Forker 安装的标记区块、skills 与未写入数据的 .fork/
   skills              列出内置的 Fork 全生命周期 Skills
   validate-manifest   校验 .fork/manifest.yaml 结构与 L0–L5 规则
@@ -80,8 +83,10 @@ func printHelp(w io.Writer) {
   help                显示帮助
 
 示例:
-  forker init                         # 在当前 Fork 仓库一键初始化
+  forker init                         # 在当前 Fork 仓库一键初始化并自动提交
   forker init --claude --cursor       # 额外生成 CLAUDE.md、.claude/skills/ 与 Cursor 规则
+  forker upgrade --dry-run            # 预览将删除的旧工作流与新版本覆盖范围
+  forker upgrade                      # 升级已初始化的项目并自动提交
   forker remove --dry-run             # 预览移除操作，不修改文件
   forker remove                       # 安全移除（若 .fork/ 含定制记录则默认保留）
   forker delta                        # 审计相对上游基准的差异
@@ -158,6 +163,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	minimal := fsFlags.Bool("minimal", false, "仅生成 AGENTS.md 与 .fork/，不写入 skills/")
 	dryRun := fsFlags.Bool("dry-run", false, "预览将创建的文件，不实际写入")
 	force := fsFlags.Bool("force", false, "覆盖同名模板和技能，保留已有清单、台账与门禁")
+	noCommit := fsFlags.Bool("no-commit", false, "跳过初始化后的自动 Git 提交")
 	updateSkills := fsFlags.Bool("update-skills", false, "仅刷新内置技能文件，保留其他项目文件")
 
 	ordered := reorderArgs(args, map[string]bool{"upstream": true, "extension-root": true})
@@ -183,6 +189,12 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	pf, err := checkAutoCommitPreflight(repo, *noCommit || *updateSkills, *dryRun)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+
 	det := gitutil.DetectUpstream(repo, *upstream)
 	er := strings.TrimSpace(*extRoot)
 	if er == "" {
@@ -201,6 +213,10 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	var created []string
 	var updated []string
 	var skipped []string
+	var touchedPaths []string
+	managedSet := map[string]bool{}
+	markerSet := map[string]bool{}
+	fileHashes := map[string]string{}
 
 	writeManagedFile := func(dst string, rel, body string) error {
 		if err := checkWritePath(repo, dst); err != nil {
@@ -219,6 +235,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fmt.Errorf("%s: %w", rel, err)
 		}
+		markerSet[rel] = true
 		switch status {
 		case markerSkipped:
 			skipped = append(skipped, rel+"（已含 Forker 标记区块）")
@@ -230,6 +247,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		case markerUpdated:
 			updated = append(updated, rel+"（已更新 Forker 标记区块，保留原有内容）")
 		}
+		touchedPaths = append(touchedPaths, rel)
 		if !*dryRun {
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				return err
@@ -243,7 +261,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 
 	writeBytes := func(dstRel string, data []byte) error {
 		dst := filepath.Join(repo, filepath.FromSlash(dstRel))
-		state := dstRel == ".fork/manifest.yaml" || dstRel == ".fork/ledger.yaml" || dstRel == ".fork/gates.yaml"
+		state := isStateFile(dstRel)
 		if err := checkWritePath(repo, dst); err != nil {
 			return err
 		}
@@ -257,9 +275,21 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
+		if !state {
+			managedSet[dstRel] = true
+		}
 		if existed && (state || (!*force && !*updateSkills)) {
 			skipped = append(skipped, dstRel)
+			if !state {
+				if existingHash, hErr := fileSHA256Tag(dst); hErr == nil {
+					fileHashes[dstRel] = existingHash
+				}
+			}
 			return nil
+		}
+		touchedPaths = append(touchedPaths, dstRel)
+		if !state {
+			fileHashes[dstRel] = sha256Tag(data)
 		}
 		if !*dryRun {
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -375,18 +405,88 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var commitSHA string
+	if !*updateSkills {
+		verAbs := filepath.Join(repo, filepath.FromSlash(VersionFileRel))
+		verExisted := existsAny(verAbs)
+		if len(created) > 0 || len(updated) > 0 || !verExisted || *force {
+			if err := checkWritePath(repo, verAbs); err != nil {
+				fmt.Fprintf(stderr, "错误: %v\n", err)
+				return 1
+			}
+			managedList := make([]string, 0, len(managedSet))
+			for k := range managedSet {
+				managedList = append(managedList, k)
+			}
+			markerList := make([]string, 0, len(markerSet))
+			for k := range markerSet {
+				markerList = append(markerList, k)
+			}
+			rec := InstallRecord{
+				SchemaVersion:  versionSchema,
+				ForkerVersion:  Version,
+				UpstreamRemote: det.Remote,
+				UpstreamBranch: det.Branch,
+				ExtensionRoot:  er,
+				Claude:         *withClaude || *allAgents,
+				Cursor:         *withCursor || *allAgents,
+				Minimal:        *minimal,
+				ManagedFiles:   managedList,
+				MarkerFiles:    markerList,
+				Files:          fileHashes,
+			}
+			verBytes, err := marshalInstallRecord(rec)
+			if err != nil {
+				fmt.Fprintf(stderr, "错误: %v\n", err)
+				return 1
+			}
+			if !*dryRun {
+				if err := os.MkdirAll(filepath.Dir(verAbs), 0o755); err != nil {
+					fmt.Fprintf(stderr, "错误: %v\n", err)
+					return 1
+				}
+				if err := os.WriteFile(verAbs, verBytes, 0o644); err != nil {
+					fmt.Fprintf(stderr, "错误: %v\n", err)
+					return 1
+				}
+			}
+			if verExisted {
+				updated = append(updated, VersionFileRel)
+			} else {
+				created = append(created, VersionFileRel)
+			}
+			touchedPaths = append(touchedPaths, VersionFileRel)
+		}
+
+		if pf.canCommit && len(touchedPaths) > 0 {
+			msg := fmt.Sprintf("chore(forker): init %s\n\nForker-Action: init\nForker-Version: %s\n", Version, Version)
+			sha, err := stageAndCommitPaths(repo, touchedPaths, msg)
+			if err != nil {
+				fmt.Fprintf(stderr, "错误: %v\n", err)
+				return 1
+			}
+			commitSHA = sha
+		}
+	}
+
 	header := "已完成初始化"
 	if *dryRun {
 		header = "[DRY-RUN] 计划初始化"
 	}
 	fmt.Fprintf(stdout, "%s: %s\n", header, repo)
 	if !*updateSkills {
+		fmt.Fprintf(stdout, "版本记录: %s (%s)\n", VersionFileRel, Version)
 		if det.Detected {
 			fmt.Fprintf(stdout, "探测到上游 %s/%s，共同祖先 %s（未验收）\n", det.Remote, det.Branch, det.BaseSHA)
 		} else {
 			fmt.Fprintf(stdout, "上游配置: %s/%s（未检测到 upstream remote 或没有唯一共同祖先，请检查 remote、分支与 fetch 历史）\n", det.Remote, det.Branch)
 		}
 		fmt.Fprintf(stdout, "隔离目录约定: %s\n", er)
+		if commitSHA != "" {
+			fmt.Fprintf(stdout, "已自动提交: %s\n", commitSHA)
+		} else if pf.warnMsg != "" {
+			fmt.Fprintf(stdout, "提示: %s\n", pf.warnMsg)
+		}
 	}
 
 	if len(created) > 0 {
@@ -413,6 +513,398 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "\n已跳过（保留已有文件，请核对项目配置及 AGENTS.md 路由）:")
 		for _, s := range skipped {
 			fmt.Fprintf(stdout, "  = %s\n", s)
+		}
+	}
+	return 0
+}
+
+func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
+	fsFlags := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+	upstream := fsFlags.String("upstream", "", "覆盖上游基准（默认沿用 .fork/version.json）")
+	extRoot := fsFlags.String("extension-root", "", "覆盖隔离目录约定（默认沿用 .fork/version.json）")
+	withClaude := fsFlags.Bool("claude", false, "启用/保留 CLAUDE.md 与 .claude/skills/")
+	withCursor := fsFlags.Bool("cursor", false, "启用/保留 .cursor/rules/forker.mdc")
+	allAgents := fsFlags.Bool("all-agents", false, "同时启用 Claude Code 与 Cursor 适配文件")
+	minimal := fsFlags.Bool("minimal", false, "升级为精简模式（移除已安装 skills/，仅保留规则与 .fork/）")
+	dryRun := fsFlags.Bool("dry-run", false, "预览将删除与重写的文件，不实际落盘")
+	force := fsFlags.Bool("force", false, "同版本强制重装，并覆盖已被本地修改的托管工作流文件")
+	noCommit := fsFlags.Bool("no-commit", false, "跳过升级后的自动 Git 提交")
+
+	valueFlags := map[string]bool{"upstream": true, "extension-root": true}
+	if err := fsFlags.Parse(reorderArgs(args, valueFlags)); err != nil {
+		return 2
+	}
+	if fsFlags.NArg() > 1 {
+		fmt.Fprintln(stderr, "upgrade 只接受一个目标目录")
+		return 2
+	}
+	explicitFlags := map[string]bool{}
+	fsFlags.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
+
+	target := "."
+	if fsFlags.NArg() > 0 {
+		target = fsFlags.Arg(0)
+	}
+	repo, err := filepath.Abs(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: 无法解析目标路径 %s: %v\n", target, err)
+		return 1
+	}
+	if info, err := os.Stat(repo); err != nil || !info.IsDir() {
+		fmt.Fprintf(stderr, "错误: 目标目录不存在: %s\n", repo)
+		return 1
+	}
+
+	oldRec, err := loadInstallRecord(repo)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: 未找到有效的 %s（%v）。若项目是在版本记录功能之前初始化的，请先运行 `forker init --force` 建立版本基线。\n", VersionFileRel, err)
+		return 1
+	}
+
+	if oldRec.ForkerVersion == Version && !*force {
+		fmt.Fprintf(stdout, "当前已是最新版本 %s（如需强制重装或刷新选项，请传 --force）。\n", Version)
+		return 0
+	}
+
+	pf, err := checkAutoCommitPreflight(repo, *noCommit, *dryRun)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+
+	// Inherit previous install options unless explicitly overridden.
+	useClaude := oldRec.Claude
+	if explicitFlags["claude"] || explicitFlags["all-agents"] {
+		useClaude = *withClaude || *allAgents
+	}
+	useCursor := oldRec.Cursor
+	if explicitFlags["cursor"] || explicitFlags["all-agents"] {
+		useCursor = *withCursor || *allAgents
+	}
+	useMinimal := oldRec.Minimal
+	if explicitFlags["minimal"] {
+		useMinimal = *minimal
+	}
+	er := oldRec.ExtensionRoot
+	if er == "" {
+		er = "fork/"
+	}
+	if explicitFlags["extension-root"] {
+		er = strings.TrimSpace(*extRoot)
+	}
+	if !strings.HasSuffix(er, "/") {
+		er += "/"
+	}
+	upstreamSpec := oldRec.UpstreamRemote + "/" + oldRec.UpstreamBranch
+	if explicitFlags["upstream"] {
+		upstreamSpec = *upstream
+	}
+	det := gitutil.DetectUpstream(repo, upstreamSpec)
+	if !manifest.ValidRoot(er) || strings.ContainsAny(det.Remote+det.Branch, "\r\n\t") || det.Remote == "" || det.Branch == "" {
+		fmt.Fprintln(stderr, "上游参数或仓库内隔离目录无效")
+		return 2
+	}
+
+	// Look up the previous install commit and collect every old managed workflow file.
+	oldCommitSHA, commitFiles, foundCommit := findInstallCommit(repo, oldRec.ForkerVersion)
+	oldManagedSet := map[string]bool{}
+	for _, f := range oldRec.ManagedFiles {
+		n := gitutil.NormalizePath(f)
+		if n != "" && !isStateFile(n) && !isMarkerFile(n) {
+			oldManagedSet[n] = true
+		}
+	}
+	for f := range oldRec.Files {
+		n := gitutil.NormalizePath(f)
+		if n != "" && !isStateFile(n) && !isMarkerFile(n) {
+			oldManagedSet[n] = true
+		}
+	}
+	for _, f := range commitFiles {
+		if isManagedWorkflowPath(f) {
+			oldManagedSet[f] = true
+		}
+	}
+	oldManaged := make([]string, 0, len(oldManagedSet))
+	for f := range oldManagedSet {
+		oldManaged = append(oldManaged, f)
+	}
+	sort.Strings(oldManaged)
+
+	// Preflight 1: ensure no old managed file was locally modified (unless --force) or symlinked.
+	var modified []string
+	for _, rel := range oldManaged {
+		abs := filepath.Join(repo, filepath.FromSlash(rel))
+		if !existsAny(abs) {
+			continue
+		}
+		if err := checkWritePath(repo, abs); err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+		if wantHash, ok := oldRec.Files[rel]; ok && !*force {
+			gotHash, err := fileSHA256Tag(abs)
+			if err != nil {
+				fmt.Fprintf(stderr, "错误: 读取 %s 失败: %v\n", rel, err)
+				return 1
+			}
+			if gotHash != wantHash {
+				modified = append(modified, rel)
+			}
+		}
+	}
+	if len(modified) > 0 {
+		fmt.Fprintf(stderr, "错误: 以下托管工作流文件在本地被修改，已中止升级以避免覆盖:\n")
+		for _, m := range modified {
+			fmt.Fprintf(stderr, "  ! %s\n", m)
+		}
+		fmt.Fprintln(stderr, "请先备份/迁移自定义修改，或传 --force 强制覆盖。")
+		return 1
+	}
+
+	// Preflight 2: ensure marker files have valid markers before modifying anything.
+	agentsAbs, agentsRel := resolveAgentsFilePath(repo)
+	replacer := templateValues(det, er)
+	agentsTpl, err := fs.ReadFile(forker.Assets, "templates/AGENTS.fork.md")
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: 缺少内置模板 templates/AGENTS.fork.md: %v\n", err)
+		return 1
+	}
+	agentsBody := replacer.Replace(string(agentsTpl))
+	type markerPlan struct {
+		abs     string
+		rel     string
+		next    string
+		status  markerOpStatus
+		existed bool
+	}
+	var markerPlans []markerPlan
+	planMarker := func(abs, rel, body string) error {
+		if err := checkWritePath(repo, abs); err != nil {
+			return err
+		}
+		existed := existsAny(abs)
+		existing := ""
+		if existed {
+			raw, err := os.ReadFile(abs)
+			if err != nil {
+				return err
+			}
+			existing = string(raw)
+		}
+		next, st, err := upsertMarkerBlock(existing, body, existed, true)
+		if err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
+		}
+		markerPlans = append(markerPlans, markerPlan{abs: abs, rel: rel, next: next, status: st, existed: existed})
+		return nil
+	}
+	if err := planMarker(agentsAbs, agentsRel, agentsBody); err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+	if useClaude {
+		claudeAbs := filepath.Join(repo, "CLAUDE.md")
+		if err := planMarker(claudeAbs, "CLAUDE.md", "@"+agentsRel); err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+	}
+
+	// Prepare the full new managed file map before touching disk.
+	newManaged := map[string][]byte{}
+	addNewEmbedded := func(srcPath, dstRel string) error {
+		raw, err := fs.ReadFile(forker.Assets, srcPath)
+		if err != nil {
+			return fmt.Errorf("缺少内置模板 %s: %w", srcPath, err)
+		}
+		dstAbs := filepath.Join(repo, filepath.FromSlash(dstRel))
+		if err := checkWritePath(repo, dstAbs); err != nil {
+			return err
+		}
+		newManaged[gitutil.NormalizePath(dstRel)] = raw
+		return nil
+	}
+	if err := addNewEmbedded("templates/.fork/contracts/feature-contract.template.md", ".fork/contracts/feature-contract.template.md"); err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+	reviewFiles, err := fs.Glob(forker.Assets, "templates/reviews/*.template.md")
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+	for _, rf := range reviewFiles {
+		if err := addNewEmbedded(rf, ".fork/reviews/"+filepath.Base(rf)); err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+	}
+	if !useMinimal {
+		skillNames, err := listEmbeddedSkills()
+		if err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+		skillRoots := []string{".agents/skills"}
+		if useClaude {
+			skillRoots = append(skillRoots, ".claude/skills")
+		}
+		for _, root := range skillRoots {
+			for _, name := range skillNames {
+				srcRoot := "skills/" + name
+				err := fs.WalkDir(forker.Assets, srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
+					if walkErr != nil {
+						return walkErr
+					}
+					if d.IsDir() {
+						return nil
+					}
+					return addNewEmbedded(p, root+"/"+strings.TrimPrefix(p, "skills/"))
+				})
+				if err != nil {
+					fmt.Fprintf(stderr, "错误: %v\n", err)
+					return 1
+				}
+			}
+		}
+	}
+	if useCursor {
+		cursorAbs := filepath.Join(repo, ".cursor", "rules", "forker.mdc")
+		if err := checkWritePath(repo, cursorAbs); err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+		newManaged[".cursor/rules/forker.mdc"] = []byte(cursorBody)
+	}
+
+	// Execute deletion of all old managed workflow files first, then install the new version.
+	var removed []string
+	var written []string
+	var touched []string
+	stopDirs := map[string]bool{".fork": true}
+
+	for _, rel := range oldManaged {
+		abs := filepath.Join(repo, filepath.FromSlash(rel))
+		if !existsAny(abs) {
+			continue
+		}
+		if !*dryRun {
+			if err := os.Remove(abs); err != nil {
+				fmt.Fprintf(stderr, "错误: 删除旧文件 %s 失败: %v\n", rel, err)
+				return 1
+			}
+			pruneEmptyAncestors(repo, rel, stopDirs)
+		}
+		touched = append(touched, rel)
+		if _, stillWanted := newManaged[rel]; !stillWanted {
+			removed = append(removed, rel)
+		}
+	}
+
+	newManagedPaths := make([]string, 0, len(newManaged))
+	for rel := range newManaged {
+		newManagedPaths = append(newManagedPaths, rel)
+	}
+	sort.Strings(newManagedPaths)
+	newHashes := make(map[string]string, len(newManagedPaths))
+	for _, rel := range newManagedPaths {
+		data := newManaged[rel]
+		newHashes[rel] = sha256Tag(data)
+		if !*dryRun {
+			abs := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+				fmt.Fprintf(stderr, "错误: %v\n", err)
+				return 1
+			}
+			if err := os.WriteFile(abs, data, 0o644); err != nil {
+				fmt.Fprintf(stderr, "错误: 写入 %s 失败: %v\n", rel, err)
+				return 1
+			}
+		}
+		written = append(written, rel)
+		touched = append(touched, rel)
+	}
+
+	newMarkerList := make([]string, 0, len(markerPlans))
+	for _, mp := range markerPlans {
+		newMarkerList = append(newMarkerList, mp.rel)
+		if !*dryRun {
+			if err := os.MkdirAll(filepath.Dir(mp.abs), 0o755); err != nil {
+				fmt.Fprintf(stderr, "错误: %v\n", err)
+				return 1
+			}
+			if err := os.WriteFile(mp.abs, []byte(mp.next), 0o644); err != nil {
+				fmt.Fprintf(stderr, "错误: 写入 %s 失败: %v\n", mp.rel, err)
+				return 1
+			}
+		}
+		written = append(written, mp.rel+"（已更新标记区块）")
+		touched = append(touched, mp.rel)
+	}
+
+	newRec := InstallRecord{
+		SchemaVersion:  versionSchema,
+		ForkerVersion:  Version,
+		UpstreamRemote: det.Remote,
+		UpstreamBranch: det.Branch,
+		ExtensionRoot:  er,
+		Claude:         useClaude,
+		Cursor:         useCursor,
+		Minimal:        useMinimal,
+		ManagedFiles:   newManagedPaths,
+		MarkerFiles:    newMarkerList,
+		Files:          newHashes,
+	}
+	verBytes, err := marshalInstallRecord(newRec)
+	if err != nil {
+		fmt.Fprintf(stderr, "错误: %v\n", err)
+		return 1
+	}
+	if !*dryRun {
+		verAbs := filepath.Join(repo, filepath.FromSlash(VersionFileRel))
+		if err := os.WriteFile(verAbs, verBytes, 0o644); err != nil {
+			fmt.Fprintf(stderr, "错误: 写入 %s 失败: %v\n", VersionFileRel, err)
+			return 1
+		}
+	}
+	touched = append(touched, VersionFileRel)
+
+	var newCommitSHA string
+	if pf.canCommit {
+		msg := fmt.Sprintf(
+			"chore(forker): upgrade %s -> %s\n\nForker-Action: upgrade\nForker-From: %s\nForker-Version: %s\n",
+			oldRec.ForkerVersion, Version, oldRec.ForkerVersion, Version,
+		)
+		sha, err := stageAndCommitPaths(repo, touched, msg)
+		if err != nil {
+			fmt.Fprintf(stderr, "错误: %v\n", err)
+			return 1
+		}
+		newCommitSHA = sha
+	}
+
+	header := "已完成升级"
+	if *dryRun {
+		header = "[DRY-RUN] 计划升级"
+	}
+	fmt.Fprintf(stdout, "%s: %s -> %s (%s)\n", header, oldRec.ForkerVersion, Version, repo)
+	if foundCommit {
+		fmt.Fprintf(stdout, "旧版本提交: %s\n", shortSHA(oldCommitSHA))
+	} else {
+		fmt.Fprintf(stdout, "旧版本提交: 未在 Git 历史中定位到对应提交，已按 %s 清单执行清理\n", VersionFileRel)
+	}
+	if newCommitSHA != "" {
+		fmt.Fprintf(stdout, "已自动提交: %s\n", newCommitSHA)
+	} else if pf.warnMsg != "" {
+		fmt.Fprintf(stdout, "提示: %s\n", pf.warnMsg)
+	}
+	fmt.Fprintf(stdout, "清理旧文件: %d | 写入/更新: %d | 保留状态文件: .fork/manifest.yaml, .fork/ledger.yaml, .fork/gates.yaml\n", len(removed), len(written))
+	if len(removed) > 0 {
+		fmt.Fprintln(stdout, "\n已移除的旧版工作流文件:")
+		for _, r := range removed {
+			fmt.Fprintf(stdout, "  - %s\n", r)
 		}
 	}
 	return 0
@@ -573,6 +1065,38 @@ func cmdRemove(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// Also remove any previously tracked managed files (e.g. renamed/removed skills from older versions).
+	if oldRec, err := loadInstallRecord(repo); err == nil {
+		stopDirs := map[string]bool{".fork": true}
+		for _, rel := range oldRec.ManagedFiles {
+			n := gitutil.NormalizePath(rel)
+			if isStateFile(n) || isMarkerFile(n) || strings.HasPrefix(n, ".fork/") {
+				continue
+			}
+			abs := filepath.Join(repo, filepath.FromSlash(n))
+			if !existsAny(abs) {
+				continue
+			}
+			wantHash, ok := oldRec.Files[n]
+			if !ok {
+				continue
+			}
+			gotHash, err := fileSHA256Tag(abs)
+			if err != nil || gotHash != wantHash || checkWritePath(repo, abs) != nil {
+				preserved = append(preserved, n+"（内容有差异）")
+				continue
+			}
+			if !*dryRun {
+				if err := os.Remove(abs); err != nil {
+					warnings = append(warnings, fmt.Sprintf("删除失败 %s: %v", n, err))
+					continue
+				}
+				pruneEmptyAncestors(repo, n, stopDirs)
+			}
+			deleted = append(deleted, n)
+		}
+	}
+
 	// 4. Handle .fork/ governance state safely
 	forkDir := filepath.Join(repo, ".fork")
 	if existsAny(forkDir) {
@@ -667,7 +1191,25 @@ func sameFile(repo, path string, want []byte) bool {
 // byte for byte, including local gate settings, comments and older templates.
 func detectForkUserData(forkDir string) (bool, string) {
 	repo := filepath.Dir(forkDir)
-	values := templateValues(gitutil.DetectUpstream(repo, ""), "fork/")
+	extRoot := "fork/"
+	var verRec *InstallRecord
+	if rec, err := loadInstallRecord(repo); err == nil {
+		verRec = rec
+		if manifest.ValidRoot(rec.ExtensionRoot) {
+			extRoot = rec.ExtensionRoot
+		}
+	}
+	// Prefer manifest.yaml's own extension_root because `init --force` preserves existing state files.
+	if mPath, err := manifest.FindManifest(repo, ""); err == nil {
+		if data, err := manifest.LoadStructured(mPath); err == nil {
+			if fc, ok := data["fork"].(map[string]any); ok {
+				if r := manifest.AsString(fc["extension_root"]); manifest.ValidRoot(r) {
+					extRoot = r
+				}
+			}
+		}
+	}
+	values := templateValues(gitutil.DetectUpstream(repo, ""), extRoot)
 	err := filepath.WalkDir(forkDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -678,6 +1220,9 @@ func detectForkUserData(forkDir string) (bool, string) {
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() && (rel == ".fork" || rel == ".fork/contracts" || rel == ".fork/reviews") {
+			return nil
+		}
+		if rel == VersionFileRel && verRec != nil {
 			return nil
 		}
 		src := "templates/" + rel

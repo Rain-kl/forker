@@ -27,11 +27,15 @@ forker init --dry-run
 
 `forker init` 会自动检测目标仓库中的 `upstream` remote、默认分支和 `merge-base` SHA，在 `AGENTS.md` 与 `.fork/manifest.yaml` 写入探测结果，`.fork/ledger.yaml` 的 `last_synced_sha` 初始为空（不会误把 `origin` 当成 `upstream`）。
 
-`AGENTS.md` / `CLAUDE.md` 均以 `<!-- forker:start -->` 和 `<!-- forker:end -->` 标记包裹，已有内容不会被覆盖；执行 `forker remove` 可移除标记区块与内容一致的内置技能。已修改的状态默认保留，`--purge` 会删除整个 `.fork/`。
+`AGENTS.md` / `CLAUDE.md` 均以 `<!-- forker:start -->` 和 `<!-- forker:end -->` 标记包裹，已有内容不会被覆盖。`forker init` 会生成 `.fork/version.json` 并仅针对本次写入的文件自动提交（含 `Forker-Version` Trailer，暂存区有其他改动时会中止以防混入，传 `--no-commit` 可跳过）。
+
+当 `forker` 本身更新后，运行 `forker upgrade`（可先 `--dry-run` 预览）：它会根据 `.fork/version.json` 及当时提交记录清理旧版托管的 Skills、模板与旧标记区块，再写入新版并自动提交，同时保留 `.fork/manifest.yaml`、`.fork/ledger.yaml`、`.fork/gates.yaml` 及自定义契约记录。
+
+执行 `forker remove` 可移除标记区块与内容一致的内置技能。已修改的状态默认保留，`--purge` 会删除整个 `.fork/`。
 
 ---
 
-只更新同名技能入口可用 `forker init --update-skills --dry-run` 预览，再去掉 `--dry-run` 执行。Claude 目录另加 `--claude`。该模式不更新规则文件和项目台账。核对宿主实际加载的规则及技能目录。
+若只想刷新同名技能入口而不更新规则文件、模板或版本记录，可用 `forker init --update-skills --dry-run` 预览（Claude 目录另加 `--claude`）。核对宿主实际加载的规则及技能目录。
 
 ## 2. 各工具的文件布局
 

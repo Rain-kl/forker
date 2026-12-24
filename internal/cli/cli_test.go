@@ -123,7 +123,7 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 	}
 	fc := data["fork"].(map[string]any)
 	baseRef := manifest.AsString(fc["base_ref"])
-	if baseRef != runGit(t, repo, "rev-parse", "HEAD") {
+	if baseRef != runGit(t, repo, "rev-parse", "upstream/main") {
 		t.Fatalf("incorrect inferred base %q", baseRef)
 	}
 	ledger, err := manifest.LoadStructured(filepath.Join(repo, ".fork/ledger.yaml"))
@@ -131,9 +131,13 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 		t.Fatalf("init invented a completed sync: %v %v", ledger, err)
 	}
 
-	// A fresh multi-agent install must not trip its own strict gate.
-	runGit(t, repo, "add", "-A")
-	runGit(t, repo, "commit", "-m", "init")
+	// A fresh multi-agent install auto-commits cleanly and must not trip its own strict gate.
+	if st := runGit(t, repo, "status", "--porcelain"); st != "" {
+		t.Fatalf("expected clean working tree after auto-commit init, got:\n%s", st)
+	}
+	if msg := runGit(t, repo, "log", "-n", "1", "--format=%B"); !strings.Contains(msg, "Forker-Version: "+Version) {
+		t.Fatalf("expected Forker-Version trailer in init commit, got:\n%s", msg)
+	}
 	out.Reset()
 	if code := Run([]string{"check-diff", "--strict", "--repo", repo}, &out, &errBuf); code != 0 {
 		t.Fatal(out.String(), errBuf.String())
@@ -539,6 +543,189 @@ func TestRemoveKeepStateFlag(t *testing.T) {
 	}
 }
 
+func TestInitRefusesStagedChangesUnlessNoCommit(t *testing.T) {
+	repo, _ := setupForkRepo(t)
+	writeFile(t, filepath.Join(repo, "staged.txt"), "user work\n")
+	runGit(t, repo, "add", "staged.txt")
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", repo, "--minimal"}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected init to refuse unrelated staged changes, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "暂存区") {
+		t.Fatalf("expected staged-changes warning, got: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, VersionFileRel)); !os.IsNotExist(err) {
+		t.Fatalf("init should abort before writing version file when staged changes exist")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"init", repo, "--minimal", "--no-commit"}, &out, &errBuf); code != 0 {
+		t.Fatalf("init --no-commit should succeed: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, VersionFileRel)); err != nil {
+		t.Fatalf("expected version.json with --no-commit: %v", err)
+	}
+}
+
+func TestUpgradeRemovesOldCommitWorkflowAndPreservesState(t *testing.T) {
+	origVersion := Version
+	defer func() { Version = origVersion }()
+
+	repo, _ := setupForkRepo(t)
+	origAgents := "# Upstream AGENTS\n\nKeep upstream rules.\n"
+	origClaude := "# Upstream CLAUDE\n\nKeep claude rules.\n"
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), origAgents)
+	writeFile(t, filepath.Join(repo, "CLAUDE.md"), origClaude)
+	writeFile(t, filepath.Join(repo, "unrelated.txt"), "do not commit me\n")
+	writeFile(t, filepath.Join(repo, ".agents/skills/my-skill/SKILL.md"), "---\nname: my-skill\n---\n")
+
+	// 1. Install v0.1.0-old and verify auto-commit skips unrelated files.
+	Version = "0.1.0-old"
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"init", repo, "--all-agents"}, &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %s", errBuf.String())
+	}
+	if st := runGit(t, repo, "status", "--porcelain"); !strings.Contains(st, "unrelated.txt") || !strings.Contains(st, "my-skill") {
+		t.Fatalf("expected unrelated user files to remain untracked, got:\n%s", st)
+	}
+	initSHA := runGit(t, repo, "rev-parse", "HEAD")
+
+	// 2. Simulate an old removed skill recorded in both the old commit and version.json.
+	legacyRel := ".agents/skills/legacy-removed-skill/SKILL.md"
+	legacyBody := "---\nname: legacy-removed-skill\n---\nold skill\n"
+	writeFile(t, filepath.Join(repo, legacyRel), legacyBody)
+	rec, err := loadInstallRecord(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.ManagedFiles = append(rec.ManagedFiles, legacyRel)
+	rec.Files[legacyRel] = sha256Tag([]byte(legacyBody))
+	recBytes, err := marshalInstallRecord(*rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, VersionFileRel), string(recBytes))
+	runGit(t, repo, "add", "--", legacyRel, VersionFileRel)
+	runGit(t, repo, "commit", "--amend", "--no-edit")
+	initSHA = runGit(t, repo, "rev-parse", "HEAD")
+
+	// 3. Add real user customization inside .fork/ (must survive upgrade untouched).
+	customManifest := `schema_version: 2
+fork:
+  upstream_remote: upstream
+  upstream_branch: main
+  extension_root: fork/
+patches:
+  - id: keep-patch
+    title: Preserve me across upgrades
+    level: L2
+    status: active
+    load_bearing: true
+    rationale: Business rule
+    touches:
+      files: [fork/**]
+    constraints:
+      - rule: MUST
+        text: Always keep
+`
+	customContract := "# My Feature Contract\n"
+	writeFile(t, filepath.Join(repo, ".fork/manifest.yaml"), customManifest)
+	writeFile(t, filepath.Join(repo, ".fork/contracts/my-feature.md"), customContract)
+	runGit(t, repo, "add", "--", ".fork/manifest.yaml", ".fork/contracts/my-feature.md")
+	runGit(t, repo, "commit", "-m", "record custom patch")
+
+	// 4. Bump CLI version to 0.2.0-new and verify dry-run leaves everything untouched.
+	Version = "0.2.0-new"
+	beforeHead := runGit(t, repo, "rev-parse", "HEAD")
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"upgrade", repo, "--dry-run"}, &out, &errBuf); code != 0 {
+		t.Fatalf("upgrade --dry-run failed: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, legacyRel)); err != nil {
+		t.Fatalf("dry-run should not remove legacy skill")
+	}
+	if runGit(t, repo, "rev-parse", "HEAD") != beforeHead {
+		t.Fatalf("dry-run should not create a commit")
+	}
+
+	// 5. Locally modified managed skill blocks upgrade until restored or --force.
+	skillPath := filepath.Join(repo, ".agents/skills/upstream-analysis/SKILL.md")
+	origSkillRaw, _ := os.ReadFile(skillPath)
+	writeFile(t, skillPath, "local edit\n")
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"upgrade", repo}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected upgrade to refuse overwriting modified skill, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "upstream-analysis/SKILL.md") {
+		t.Fatalf("expected modified file in error output, got: %s", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, legacyRel)); err != nil {
+		t.Fatalf("aborted upgrade must not delete old files")
+	}
+	writeFile(t, skillPath, string(origSkillRaw))
+
+	// 6. Real upgrade removes legacy skill, updates marker blocks & skills, preserves state, and auto-commits.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"upgrade", repo}, &out, &errBuf); code != 0 {
+		t.Fatalf("upgrade failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), initSHA[:12]) {
+		t.Fatalf("expected old commit SHA %s in upgrade output:\n%s", initSHA[:12], out.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/legacy-removed-skill")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy removed skill dir to be deleted and pruned")
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/my-skill/SKILL.md")); err != nil {
+		t.Fatalf("expected user skill to be preserved")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, ".fork/manifest.yaml")); string(got) != customManifest {
+		t.Fatalf("manifest.yaml must be preserved on upgrade")
+	}
+	if got, _ := os.ReadFile(filepath.Join(repo, ".fork/contracts/my-feature.md")); string(got) != customContract {
+		t.Fatalf("custom contract must be preserved on upgrade")
+	}
+	gotAgents, _ := os.ReadFile(filepath.Join(repo, "AGENTS.md"))
+	if !strings.HasPrefix(string(gotAgents), origAgents) || !strings.Contains(string(gotAgents), MarkerStart) {
+		t.Fatalf("upstream AGENTS.md content must be preserved:\n%s", string(gotAgents))
+	}
+	gotClaude, _ := os.ReadFile(filepath.Join(repo, "CLAUDE.md"))
+	if !strings.HasPrefix(string(gotClaude), origClaude) || !strings.Contains(string(gotClaude), MarkerStart) {
+		t.Fatalf("upstream CLAUDE.md content must be preserved:\n%s", string(gotClaude))
+	}
+	newRec, err := loadInstallRecord(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newRec.ForkerVersion != "0.2.0-new" || !newRec.Claude || !newRec.Cursor {
+		t.Fatalf("unexpected upgraded version record: %+v", newRec)
+	}
+	upgradeMsg := runGit(t, repo, "log", "-n", "1", "--format=%B")
+	if !strings.Contains(upgradeMsg, "Forker-Action: upgrade") ||
+		!strings.Contains(upgradeMsg, "Forker-From: 0.1.0-old") ||
+		!strings.Contains(upgradeMsg, "Forker-Version: 0.2.0-new") {
+		t.Fatalf("expected upgrade trailers in commit message, got:\n%s", upgradeMsg)
+	}
+
+	// 7. Running upgrade again on same version is a clean no-op.
+	afterUpgradeHead := runGit(t, repo, "rev-parse", "HEAD")
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"upgrade", repo}, &out, &errBuf); code != 0 {
+		t.Fatalf("noop upgrade failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "当前已是最新版本") {
+		t.Fatalf("expected up-to-date message, got:\n%s", out.String())
+	}
+	if runGit(t, repo, "rev-parse", "HEAD") != afterUpgradeHead {
+		t.Fatalf("noop upgrade must not create a commit")
+	}
+}
+
 func TestSyncPlanSeparatesCandidateBackportAndFullSync(t *testing.T) {
 	repo, bare := setupForkRepo(t)
 	seed := filepath.Join(filepath.Dir(bare), "seed")
@@ -555,7 +742,7 @@ func TestSyncPlanSeparatesCandidateBackportAndFullSync(t *testing.T) {
 	if Run([]string{"init", repo, "--minimal"}, &out, &out) != 0 {
 		t.Fatal(out.String())
 	}
-	base := runGit(t, repo, "rev-parse", "HEAD")
+	base := runGit(t, repo, "rev-parse", "upstream/main")
 	writeFile(t, filepath.Join(repo, ".fork/manifest.yaml"), `schema_version: 2
 fork:
   upstream_remote: upstream
