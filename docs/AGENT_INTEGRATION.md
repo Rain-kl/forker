@@ -1,6 +1,6 @@
 # 多 Agent 接入指南
 
-Forker 采用 **单一事实来源 + 一键初始化** 策略：全部 9 个 `SKILL.md` 与模板通过 Go `//go:embed` 直接打入单一 `forker` 二进制，开箱即用。
+Forker 采用 **单一事实来源 + 一键初始化** 策略：全部 10 个 `SKILL.md` 与模板通过 Go `//go:embed` 直接打入单一 `forker` 二进制，开箱即用。
 
 ---
 
@@ -25,11 +25,13 @@ forker init --minimal
 forker init --dry-run
 ```
 
-`forker init` 会自动检测目标仓库中的 `upstream` remote、默认分支和 `merge-base` SHA，自动填入 `AGENTS.md`、`.fork/manifest.yaml` 与 `.fork/ledger.yaml`（不会误把 `origin` 当成 `upstream`）。
+`forker init` 会自动检测目标仓库中的 `upstream` remote、默认分支和 `merge-base` SHA，在 `AGENTS.md` 与 `.fork/manifest.yaml` 写入探测结果，`.fork/ledger.yaml` 的 `last_synced_sha` 初始为空（不会误把 `origin` 当成 `upstream`）。
 
 ---
 
-## 2. 各主流 AI 编程工具开箱即用情况
+只更新同名技能入口可用 `forker init --update-skills --dry-run` 预览，再去掉 `--dry-run` 执行。Claude 目录另加 `--claude`。该模式不更新规则文件和项目台账。核对宿主实际加载的规则及技能目录。
+
+## 2. 各工具的文件布局
 
 | 工具 | 规则文件 | Skills 目录 | 推荐命令 |
 |---|---|---|---|

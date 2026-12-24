@@ -10,8 +10,12 @@ delta_policy:
     - fork/
     - extensions/
     - .fork/
-    - .agents/
+    - .agents/skills/
     - AGENTS.md
+    - agents.md
+    - .claude/skills/
+    - CLAUDE.md
+    - .cursor/rules/forker.mdc
 
 gates:
   - name: syntax

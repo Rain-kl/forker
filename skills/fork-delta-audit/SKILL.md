@@ -13,21 +13,23 @@ description: 全量审计当前 Fork 仓库相对上游基线的代码差异、.
 
 ## 执行步骤
 
-1. **确认审计基准**：确定要对比的上游引用（`upstream/main`、`upstream/release-x` 或 `git merge-base HEAD upstream/main`）。
+1. **确认审计基准**：确定要对比的上游引用（`upstream/main` 或 `upstream/release-x`，先确认目标支持线）。
    ```bash
    git fetch upstream --tags   # 仅在允许联网且用户需要最新基准时执行
-   git merge-base HEAD upstream/main
+   git merge-base --all HEAD <upstream-ref>
    ```
-2. **执行自动化差异与 Manifest 审计**：
+2. **审计差异与清单**。有现成清单与 CLI 时使用下列命令。否则用 `git diff --name-status --find-renames <共同祖先> HEAD`、提交历史、配置和用户入口列出定制，分开标记实际发现与待确认项。
    ```bash
    forker validate-manifest
    forker delta --base <base-ref>
    forker status --base <base-ref>
+   forker sync-plan --target <base-ref> --json
    ```
+   `delta` 统计已提交差异，另列脏路径。`check-diff` 检查当前工作树。`sync-plan` 查看旧上游到候选版本的差异。固定历史 SHA 作为 `--base` 时，behind 不能表示距最新上游的距离。
 3. **分类梳理四张核心清单**：
-   - **已登记活跃补丁**：按 `L0`–`L5` 统计补丁数量、对应文件数与总增删行数。
+   - **已登记活跃补丁**：从清单筛选活跃状态后按 `L0`–`L5` 统计补丁数量（CLI 等级汇总含历史条目）、对应文件数与总增删行数。
    - **未登记的上游改动（Untracked Delta）**：存在相对上游的 diff，但未被任何 `manifest.yaml` 条目 `touches.files` 覆盖——按风险从高到低排序（核心逻辑 > 配置/依赖 > 测试/文档）。
-   - **孤儿/过期条目（Stale Entries）**：`manifest.yaml` 状态仍为 `active`，但声明的 `touches.files` 相对上游已无差异或路径已不存在（提示可能已被上游吸收、重命名或漏更状态）。
+   - **孤儿/过期条目（Stale Entries）**：`manifest.yaml` 状态仍为 `active` 或 `candidate_retire`，但声明的 `touches.files` 相对上游已无差异或路径已不存在（提示可能已被上游吸收、重命名或漏更状态）。
    - **高侵入与高频冲突热点**：同时满足「L4/L5 或上游改动行数大」且「上游同期频繁修改该文件」的交集——标注为优先重构降级（L4→L3/L1）或评估退出的目标。
 4. **提出治理优先级建议**（不直接改代码，除非用户要求修复）：
    - P0：补充 `load_bearing: true` 的未登记改动到 `manifest.yaml`（调用 `feature-contract`）。
@@ -65,4 +67,4 @@ description: 全量审计当前 Fork 仓库相对上游基线的代码差异、.
 
 ## 退出条件
 
-- `delta` 与 `validate-manifest` 均已实际执行，四张清单数据与工具输出一致，并给出清晰的 P0/P1/P2 下一步建议。
+- 四张清单均有来源和优先级。报告已执行的命令和覆盖缺口，清单不全时不能断言没有遗漏。

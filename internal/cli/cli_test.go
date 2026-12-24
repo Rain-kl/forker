@@ -61,7 +61,7 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-func TestSkillsListsAllNine(t *testing.T) {
+func TestEmbeddedSkills(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := Run([]string{"skills", "--json"}, &out, &errBuf)
 	if code != 0 {
@@ -71,8 +71,8 @@ func TestSkillsListsAllNine(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &items); err != nil {
 		t.Fatalf("invalid json: %v\n%s", err, out.String())
 	}
-	if len(items) != 9 {
-		t.Fatalf("expected 9 skills, got %d", len(items))
+	if len(items) != 10 {
+		t.Fatalf("expected 10 skills, got %d", len(items))
 	}
 }
 
@@ -92,7 +92,7 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 	// real init with flexible flag order (target before flags)
 	out.Reset()
 	errBuf.Reset()
-	code = Run([]string{"init", repo, "--claude", "--cursor"}, &out, &errBuf)
+	code = Run([]string{"init", repo, "--claude", "--cursor", "--extension-root", "custom/"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init failed: %s", errBuf.String())
 	}
@@ -104,6 +104,8 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 		".fork/manifest.yaml",
 		".fork/ledger.yaml",
 		".fork/gates.yaml",
+		".fork/reviews/semantic-conflict-review.template.md",
+		".agents/skills/fork-lifecycle/SKILL.md",
 		".fork/contracts/feature-contract.template.md",
 		".agents/skills/upstream-analysis/SKILL.md",
 		".agents/skills/patch-retirement/SKILL.md",
@@ -114,15 +116,31 @@ func TestInitZeroConfigAndFlags(t *testing.T) {
 		}
 	}
 
-	// base_ref should be auto-populated with short merge-base SHA
+	// Pin an exact inferred base, but never mark an untested sync complete.
 	data, err := manifest.LoadStructured(filepath.Join(repo, ".fork/manifest.yaml"))
 	if err != nil {
 		t.Fatalf("manifest failed to parse: %v", err)
 	}
 	fc := data["fork"].(map[string]any)
 	baseRef := manifest.AsString(fc["base_ref"])
-	if len(baseRef) != 12 {
-		t.Fatalf("expected 12-char auto-detected base_ref, got %q", baseRef)
+	if baseRef != runGit(t, repo, "rev-parse", "HEAD") {
+		t.Fatalf("incorrect inferred base %q", baseRef)
+	}
+	ledger, err := manifest.LoadStructured(filepath.Join(repo, ".fork/ledger.yaml"))
+	if err != nil || ledger["last_synced_sha"] != "" {
+		t.Fatalf("init invented a completed sync: %v %v", ledger, err)
+	}
+
+	// A fresh multi-agent install must not trip its own strict gate.
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "init")
+	out.Reset()
+	if code := Run([]string{"check-diff", "--strict", "--repo", repo}, &out, &errBuf); code != 0 {
+		t.Fatal(out.String(), errBuf.String())
+	}
+	policy, err := manifest.LoadPolicy(repo)
+	if err != nil || !guard.IsExtensionPath("custom/feature.go", policy.ExtensionRoots) {
+		t.Fatalf("custom root missing: %+v, %v", policy, err)
 	}
 
 	// validate-manifest passes right after init
@@ -170,6 +188,21 @@ func TestDeltaAndCheckDiffWorkflow(t *testing.T) {
 		t.Fatalf("init failed: %s", errBuf.String())
 	}
 
+	// Check the effective tree before committing, including files hidden by
+	// ordinary porcelain directory summaries and quoted path names.
+	writeFile(t, filepath.Join(repo, "src/app.py"), "unregistered\n")
+	runGit(t, repo, "add", "src/app.py")
+	writeFile(t, filepath.Join(repo, "README.md"), "unregistered\n")
+	extra := "新目录/新 文件.go"
+	writeFile(t, filepath.Join(repo, extra), "<<<<<<< HEAD\n")
+	out.Reset()
+	if code := Run([]string{"check-diff", "--repo", repo}, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "src/app.py") || !strings.Contains(out.String(), "README.md") || !strings.Contains(out.String(), extra) || !strings.Contains(out.String(), "冲突标记") {
+		t.Fatalf("missed worktree changes: %s", out.String())
+	}
+	if err := os.Remove(filepath.Join(repo, extra)); err != nil {
+		t.Fatal(err)
+	}
+
 	// Add isolated extension + small upstream seam + untracked upstream edit
 	writeFile(t, filepath.Join(repo, "fork/custom.py"), "def extra():\n    return 'ok'\n")
 	writeFile(t, filepath.Join(repo, "src/app.py"), "# ===================\ndef run():\n    return 'seam'\n")
@@ -206,6 +239,9 @@ patches:
       - rule: MUST_NOT
         text: Do not re-enable legacy bypass
         pattern: "LEGACY_BYPASS"
+      - rule: MUST
+        text: Keep the isolated implementation
+        pattern: "def extra"
 `
 	writeFile(t, filepath.Join(repo, ".fork/manifest.yaml"), mYAML)
 
@@ -259,7 +295,7 @@ patches:
 	if code := Run([]string{"check-diff", "--repo", repo, "--json"}, &out, &errBuf); code != 1 {
 		t.Fatalf("expected MUST_NOT failure, got %d: %s", code, out.String())
 	}
-	if !strings.Contains(out.String(), "MUST_NOT") {
+	if !strings.Contains(out.String(), "MUST_NOT") || !strings.Contains(out.String(), "违反 MUST 约束") {
 		t.Fatalf("expected MUST_NOT mention, got %s", out.String())
 	}
 
@@ -323,10 +359,205 @@ func TestGlobMatching(t *testing.T) {
 		{"src/auth/login.py", "src/auth/*.py", true},
 		{"src/auth/sub/login.py", "src/auth/*.py", false},
 		{"src/auth/login.py", "src/auth/login.py", true},
+		{"管理/入口.go", "管理/**/??.go", true},
 	}
 	for _, tc := range cases {
 		if got := guard.MatchGlob(tc.path, tc.pat); got != tc.want {
 			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.path, tc.pat, got, tc.want)
 		}
 	}
+}
+
+func TestSyncPlanSeparatesCandidateBackportAndFullSync(t *testing.T) {
+	repo, bare := setupForkRepo(t)
+	seed := filepath.Join(filepath.Dir(bare), "seed")
+	var out bytes.Buffer
+	run := func(want int, args ...string) string {
+		t.Helper()
+		out.Reset()
+		code := Run(append(args, "--repo", repo, "--json"), &out, &out)
+		if code != want || !json.Valid(out.Bytes()) {
+			t.Fatalf("%v: code %d: %s", args, code, out.String())
+		}
+		return out.String()
+	}
+	if Run([]string{"init", repo, "--minimal"}, &out, &out) != 0 {
+		t.Fatal(out.String())
+	}
+	base := runGit(t, repo, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(repo, ".fork/manifest.yaml"), `schema_version: 2
+fork:
+  upstream_remote: upstream
+  upstream_branch: main
+  base_ref: "`+base+`"
+patches:
+  - id: wrapper
+    title: Wrapper
+    level: L2
+    status: candidate_retire
+    load_bearing: true
+    rationale: Wrap run
+    touches:
+      files: [fork/**]
+    upstream_deps:
+      - target: src/app.py:run
+        kind: signature
+        expectation: Returns a string
+    constraints:
+      - rule: MUST
+        text: Preserve run
+    verification: [test-wrapper]
+`)
+	writeFile(t, filepath.Join(repo, "fork/wrapper.py"), "import app\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "local wrapper")
+	before := runGit(t, repo, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(seed, "README.md"), "upstream only\n")
+	runGit(t, seed, "commit", "-am", "notes")
+	parent := runGit(t, seed, "rev-parse", "HEAD")
+	name := "src/新 入口.py"
+	runGit(t, seed, "mv", "src/app.py", name)
+	runGit(t, seed, "commit", "-m", "move entry")
+	runGit(t, seed, "push", "origin", "main")
+	runGit(t, repo, "fetch", "upstream")
+	target := runGit(t, repo, "rev-parse", "upstream/main")
+	plan := func(args ...string) guard.SyncPlan {
+		t.Helper()
+		var p guard.SyncPlan
+		if err := json.Unmarshal([]byte(run(0, append([]string{"sync-plan"}, args...)...)), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Restrict the candidate to the documentation-only change. No path hit
+	// may exempt a critical feature from the verification inventory.
+	indirect := plan("--target", parent)
+	if len(indirect.Features) != 1 || len(indirect.Impacts) != 1 || !indirect.Features[0].Candidate {
+		t.Fatalf("lost critical feature: %+v", indirect)
+	}
+	saved := filepath.Join(t.TempDir(), "plan.json")
+	writeFile(t, saved, run(0, "sync-plan"))
+	p := plan()
+	if p.Source != "manifest" || p.FromSHA != base || p.TargetSHA != target || p.TargetInHead || len(p.Changes) != 2 || len(p.Impacts) != 1 || p.Impacts[0].Matches[0] != "upstream_deps: src/app.py" {
+		t.Fatalf("%+v", p)
+	}
+	pick := plan("--pick", target)
+	if pick.FromSHA != parent || len(pick.Changes) != 1 || pick.Changes[0].Path != name || pick.Changes[0].OldPath != "src/app.py" {
+		t.Fatalf("%+v", pick)
+	}
+	if runGit(t, repo, "status", "--porcelain") != "" || runGit(t, repo, "rev-parse", "HEAD") != before {
+		t.Fatal("plan mutated fork")
+	}
+	ledger := func(method, validation string) {
+		writeFile(t, filepath.Join(repo, ".fork/ledger.yaml"), `schema_version: 2
+upstream_branch: main
+last_synced_sha: "`+target+`"
+sync_runs:
+  - id: update
+    method: `+method+`
+    status: completed
+    target_sha: "`+target+`"
+    units:
+      - ref: main
+        status: processed
+        semantic_review: passed
+        validation: `+validation+"\n")
+	}
+	ledger("cherry-pick", "passed")
+	run(1, "sync-plan")
+	ledger("merge", "failed")
+	run(1, "check-diff")
+	ledger("merge", "passed")
+	run(1, "sync-plan")
+	writeFile(t, filepath.Join(repo, ".fork/ledger.yaml"), runGit(t, repo, "show", "HEAD:.fork/ledger.yaml")+"\n")
+	runGit(t, repo, "merge", "--no-ff", "--no-edit", target)
+	if res := run(1, "check-diff", "--strict"); !strings.Contains(res, "上游共同祖先") {
+		t.Fatalf("a clean merge still needs review: %s", res)
+	}
+	ledger("merge", "passed")
+	done := plan()
+	if !done.TargetInHead || done.Source != "ledger" || done.FromSHA != target || len(done.Changes) != 0 {
+		t.Fatalf("%+v", done)
+	}
+	// A legacy summary is readable, but cannot certify this sync.
+	run(1, "check-diff", "--strict")
+	after := runGit(t, repo, "rev-parse", "HEAD")
+	record := `schema_version: 3
+upstream_branch: main
+last_synced_sha: "` + target + `"
+sync_runs:
+  - id: merge-release
+    method: merge
+    status: completed
+    from_sha: "` + base + `"
+    target_sha: "` + target + `"
+    fork_before_sha: "` + before + `"
+    fork_after_sha: "` + after + `"
+    units:
+      - status: processed
+        strategy: BLEND
+        conflicts: [src/app.py]
+        root_cause: Local integration depended on the old name
+        prevention: Use the public adapter
+        semantic_review: passed
+        validation: passed
+    checks:
+      custom:
+        status: passed
+        evidence: wrapper smoke
+      upstream:
+        status: passed
+        evidence: existing upstream suite
+      new_features:
+        status: not_needed
+        evidence: rename only
+      coexistence:
+        status: passed
+        evidence: run with and without the wrapper
+    features:
+      - id: wrapper
+        coverage: none
+        action: keep
+        reason: no equivalent upstream functionality
+        reachability: entry to wrapper to run
+        evidence: wrapper comparison
+`
+	writeLedger := func(body string) { writeFile(t, filepath.Join(repo, ".fork/ledger.yaml"), body) }
+	check := func(want int, match string) {
+		t.Helper()
+		res := run(want, "check-diff", "--strict", "--sync-plan", saved)
+		if !strings.Contains(res, match) {
+			t.Fatalf("expected %s in %s", match, res)
+		}
+	}
+	writeLedger(record)
+	check(0, "passed")
+	if plan().ConflictHistory["src/app.py"] != 1 {
+		t.Fatal("conflict history missing")
+	}
+	manual := strings.Replace(record, "strategy: BLEND", "strategy: MANUAL_REVIEW", 1)
+	writeLedger(manual)
+	check(1, "decision")
+	writeLedger(strings.Replace(manual, "        conflicts:", `        decision:
+          approved_by: maintainer
+          choice: Retain the wrapper
+          reference: issue-42
+        conflicts:`, 1))
+	check(0, "passed")
+	writeLedger(strings.Replace(record, "strategy: BLEND", "strategy: BLEND\n        tradeoff: true", 1))
+	check(1, "decision")
+	writeLedger(strings.Replace(record, "prevention: Use the public adapter", "prevention:", 1))
+	check(1, "prevention")
+	writeLedger(strings.Replace(record, "status: passed\n        evidence: run with", "status: failed\n        evidence: run with", 1))
+	check(1, "coexistence")
+	writeLedger(strings.Replace(record, "action: keep", "action: retired", 1))
+	check(1, "decision")
+	writeLedger(strings.Replace(record, "- id: wrapper", "- id: incorrect", 1))
+	check(1, "wrapper")
+	writeLedger(record)
+	writeFile(t, filepath.Join(repo, "fork/wrapper.py"), "print('stale proof')\n")
+	check(1, "fork_after_sha")
+	writeFile(t, filepath.Join(repo, "fork/wrapper.py"), "import app\n")
+	writeFile(t, filepath.Join(repo, ".fork/gates.yaml"), "delta_policy:\n  max_untracked_upstream_files: bad\n")
+	run(1, "check-diff")
 }

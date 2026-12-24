@@ -7,7 +7,7 @@ fork:
   extension_root: fork/
 
 patches: []
-# 示例条目（按需取消注释并替换为真实内容）：
+# 添加第一条时将上方 patches: [] 改为 patches: 再取消条目注释。
 #  - id: custom-auth-hook
 #    title: 为新增登录入口接入企业 SSO 校验
 #    level: L3                         # L0 | L1 | L2 | L3 | L4 | L5
@@ -16,13 +16,21 @@ patches: []
 #    load_bearing: true
 #    owner: platform-security
 #    tickets: []
+#    origin: local                      # 或上游提交、补丁链接
+#    forwarded: pending                 # pending | not-needed | PR 链接
+#    applied_upstream: ""               # 首个包含修复的上游版本或 SHA
+#    # 上游已合并但本支持线未包含时仍保留 active / candidate_retire。
 #    rationale: >
 #      上游当前未暴露统一的登录拦截 Hook（L1 不可行），因此在登录路由保留
 #      薄转发接入点，全部 SSO 校验逻辑隔离在 fork/features/sso/。
 #    contract: .fork/contracts/custom-auth-hook.md
+#    entrypoints:                      # 真实调用入口，参与审查，不豁免上游修改
+#      - src/routes/**
+#      - src/auth/login.py
 #    touches:
 #      files:
 #        - fork/features/sso/**
+#        - fork/tests/test_sso.py
 #        - src/auth/login.py
 #      upstream_files:
 #        - src/auth/login.py
@@ -44,7 +52,7 @@ patches: []
 #    verification:
 #      - pytest fork/tests/test_sso.py
 #    retirement_criteria: 当上游提供官方 pre-auth middleware 或原生支持 SAML SSO 时评估降级或退出。
-#    # L4/L5 必填推荐：
+#    # L4/L5 需记录真实审批及契约和验证步骤。
 #    # approval:
 #    #   approved_by: ""
 #    #   approved_at: ""

@@ -2,11 +2,7 @@
 package guard
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -63,7 +59,7 @@ func MatchGlob(relPath, pattern string) bool {
 func globToRegex(pattern string) *regexp.Regexp {
 	pat := gitutil.NormalizePath(pattern)
 	var b strings.Builder
-	b.WriteByte('^')
+	b.WriteString("(?s)^")
 	for i := 0; i < len(pat); {
 		ch := pat[i]
 		switch ch {
@@ -84,17 +80,29 @@ func globToRegex(pattern string) *regexp.Regexp {
 			b.WriteString(`[^/]`)
 			i++
 		default:
-			b.WriteString(regexp.QuoteMeta(string(ch)))
-			i++
+			_, n := utf8.DecodeRuneInString(pat[i:])
+			b.WriteString(regexp.QuoteMeta(pat[i : i+n]))
+			i += n
 		}
 	}
 	b.WriteByte('$')
 	return regexp.MustCompile(b.String())
 }
 
-func matchesAny(relPath string, patterns []string) bool {
-	for _, p := range patterns {
-		if MatchGlob(relPath, p) {
+// Compile once per declaration, not once per file in a large fork.
+type pathSet []*regexp.Regexp
+
+func compilePaths(patterns []string) pathSet {
+	paths := make(pathSet, 0, len(patterns))
+	for _, pattern := range patterns {
+		paths = append(paths, globToRegex(pattern))
+	}
+	return paths
+}
+
+func (paths pathSet) matches(relPath string) bool {
+	for _, re := range paths {
+		if re.MatchString(relPath) {
 			return true
 		}
 	}
@@ -119,16 +127,19 @@ func IsExtensionPath(relPath string, roots []string) bool {
 
 // ComputeDelta computes Fork delta statistics against the resolved upstream base.
 func ComputeDelta(repo, explicitBase string, data map[string]any, manifestPath string, policy manifest.DeltaPolicy) DeltaReport {
-	ref, mergeBase := gitutil.ResolveBaseRef(repo, manifest.BaseCandidates(explicitBase, data))
-	if ref == "" || mergeBase == "" {
-		return DeltaReport{
-			ManifestPath: manifestPath,
-			Error:        "无法解析上游基准引用。请通过 --base 指定，或先配置 upstream remote / manifest.fork.base_ref。",
-		}
+	ref, mergeBase, err := gitutil.ResolveBaseRef(repo, manifest.BaseCandidates(explicitBase, data))
+	if err != nil {
+		return DeltaReport{ManifestPath: manifestPath, Error: err.Error()}
 	}
-
-	stats := gitutil.DiffStats(repo, mergeBase)
-	dirty := gitutil.DirtyFiles(repo)
+	stats, err := gitutil.DiffStats(repo, mergeBase, "HEAD")
+	if err != nil {
+		return DeltaReport{ManifestPath: manifestPath, Error: err.Error()}
+	}
+	work, err := gitutil.Status(repo)
+	if err != nil {
+		return DeltaReport{ManifestPath: manifestPath, Error: err.Error()}
+	}
+	dirty := work.Dirty
 	ahead, behind := gitutil.AheadBehind(repo, ref)
 
 	var activePatterns []string
@@ -136,6 +147,7 @@ func ComputeDelta(repo, explicitBase string, data map[string]any, manifestPath s
 		activePatterns = append(activePatterns, manifest.TouchPatterns(p)...)
 	}
 
+	activePaths := compilePaths(activePatterns)
 	report := DeltaReport{
 		BaseRef:                ref,
 		MergeBase:              mergeBase,
@@ -162,13 +174,16 @@ func ComputeDelta(repo, explicitBase string, data map[string]any, manifestPath s
 	changedPaths := make([]string, 0, len(stats))
 	for _, item := range stats {
 		changedPaths = append(changedPaths, item.Path)
+		if item.OldPath != "" {
+			changedPaths = append(changedPaths, item.OldPath)
+		}
 		report.Counts[item.Status]++
 		report.Insertions += item.Insertions
 		report.Deletions += item.Deletions
 		switch {
-		case IsExtensionPath(item.Path, policy.ExtensionRoots):
+		case isolated(item, policy.ExtensionRoots):
 			report.ExtensionFiles = append(report.ExtensionFiles, item)
-		case len(activePatterns) > 0 && matchesAny(item.Path, activePatterns):
+		case registered(item, policy.ExtensionRoots, activePaths):
 			report.TrackedUpstreamFiles = append(report.TrackedUpstreamFiles, item)
 		default:
 			report.UntrackedUpstreamFiles = append(report.UntrackedUpstreamFiles, item)
@@ -185,20 +200,20 @@ func ComputeDelta(repo, explicitBase string, data map[string]any, manifestPath s
 			report.StatusCounts[st]++
 		}
 		if manifest.ActiveStatuses[st] && lvl != "L0" {
-			pats := manifest.TouchPatterns(p)
+			pats := compilePaths(manifest.TouchPatterns(p))
 			if len(pats) == 0 {
 				continue
 			}
 			hit := false
 			for _, cp := range changedPaths {
-				if matchesAny(cp, pats) {
+				if pats.matches(cp) {
 					hit = true
 					break
 				}
 			}
 			if !hit {
 				for _, df := range dirty {
-					if matchesAny(df, pats) {
+					if pats.matches(df) {
 						hit = true
 						break
 					}
@@ -217,172 +232,12 @@ func ComputeDelta(repo, explicitBase string, data map[string]any, manifestPath s
 	return report
 }
 
-// CheckDiff performs conflict-marker, intrusion-volume, untracked-delta, and MUST_NOT pattern checks.
-func CheckDiff(repo, explicitBase string, data map[string]any, manifestPath string, manifestErr error, policy manifest.DeltaPolicy, strict bool) CheckDiffReport {
-	report := CheckDiffReport{
-		Failures: []string{},
-		Warnings: []string{},
-	}
-
-	if manifestErr != nil && manifestPath != "" {
-		report.Failures = append(report.Failures, "Manifest 解析失败: "+manifestErr.Error())
-	}
-
-	if unmerged := gitutil.UnmergedFiles(repo); len(unmerged) > 0 {
-		report.Failures = append(report.Failures, "存在未解决的 Git 冲突文件: "+strings.Join(unmerged, ", "))
-	}
-
-	dirty := gitutil.DirtyFiles(repo)
-	ref, mergeBase := gitutil.ResolveBaseRef(repo, manifest.BaseCandidates(explicitBase, data))
-	report.BaseRef = ref
-	report.MergeBase = mergeBase
-
-	var deltaStats []gitutil.FileStat
-	if ref != "" && mergeBase != "" {
-		deltaStats = gitutil.DiffStats(repo, mergeBase)
-	} else {
-		report.Warnings = append(report.Warnings, "未解析到上游基准 ref，仅执行冲突标记与工作区检查。")
-	}
-
-	scanSet := map[string]bool{}
-	for _, df := range dirty {
-		scanSet[df] = true
-	}
-	for _, s := range deltaStats {
-		if s.Status != "deleted" {
-			scanSet[s.Path] = true
-		}
-	}
-	filesToScan := make([]string, 0, len(scanSet))
-	for f := range scanSet {
-		filesToScan = append(filesToScan, f)
-	}
-	sort.Strings(filesToScan)
-	report.CheckedFiles = len(filesToScan)
-
-	for _, rel := range filesToScan {
-		hits := scanConflictMarkers(filepath.Join(repo, rel))
-		if len(hits) > 0 {
-			if len(hits) > 5 {
-				hits = hits[:5]
-			}
-			report.Failures = append(report.Failures, fmt.Sprintf("检测到冲突标记: %s (行: %v)", rel, hits))
-		}
-	}
-
-	if len(deltaStats) > 0 {
-		if len(deltaStats) >= policy.WarnBulkModifiedFiles {
-			report.Warnings = append(report.Warnings, fmt.Sprintf(
-				"改动文件总数达到 %d（阈值 %d），请核查是否混入无关重构或批量格式化（FRK-004）。",
-				len(deltaStats), policy.WarnBulkModifiedFiles,
-			))
-		}
-		var activePatterns []string
-		for _, p := range manifest.ActivePatches(data) {
-			activePatterns = append(activePatterns, manifest.TouchPatterns(p)...)
-		}
-
-		var untracked []string
-		var nonExt []string
-		for _, item := range deltaStats {
-			if IsExtensionPath(item.Path, policy.ExtensionRoots) {
-				continue
-			}
-			nonExt = append(nonExt, item.Path)
-			totalLines := item.Insertions + item.Deletions
-			if totalLines > policy.WarnUpstreamFileChangedLines {
-				report.Warnings = append(report.Warnings, fmt.Sprintf(
-					"上游文件改动较大: %s (+%d/-%d，阈值 %d 行) — 请复查是否越级 L3->L4（FRK-003）。",
-					item.Path, item.Insertions, item.Deletions, policy.WarnUpstreamFileChangedLines,
-				))
-			}
-			if data != nil && !(len(activePatterns) > 0 && matchesAny(item.Path, activePatterns)) {
-				untracked = append(untracked, item.Path)
-			}
-		}
-
-		if data == nil {
-			if len(nonExt) > 0 {
-				report.Warnings = append(report.Warnings, fmt.Sprintf(
-					"未找到 .fork/manifest.yaml，检测到 %d 个非隔离目录改动未受契约跟踪（FRK-005）。",
-					len(nonExt),
-				))
-			}
-		} else if len(untracked) > policy.MaxUntrackedUpstreamFiles {
-			shown := untracked
-			if len(shown) > 10 {
-				shown = shown[:10]
-			}
-			report.Failures = append(report.Failures, fmt.Sprintf(
-				"存在 %d 个未登记的上游改动文件（允许上限 %d）: %s",
-				len(untracked), policy.MaxUntrackedUpstreamFiles, strings.Join(shown, ", "),
-			))
-		}
-	}
-
-	// Mechanical MUST_NOT pattern scan
-	if data != nil {
-		manifestRel := ""
-		if manifestPath != "" {
-			if rel, err := filepath.Rel(repo, manifestPath); err == nil {
-				manifestRel = gitutil.NormalizePath(rel)
-			}
-		}
-		for _, p := range manifest.ActivePatches(data) {
-			pats := manifest.TouchPatterns(p)
-			if len(pats) == 0 {
-				continue
-			}
-			var matchedFiles []string
-			for _, rel := range filesToScan {
-				if rel == manifestRel {
-					continue
-				}
-				if matchesAny(rel, pats) {
-					matchedFiles = append(matchedFiles, rel)
-				}
-			}
-			constraints, _ := p["constraints"].([]any)
-			for _, cItem := range constraints {
-				c, ok := cItem.(map[string]any)
-				if !ok || manifest.AsString(c["rule"]) != "MUST_NOT" {
-					continue
-				}
-				pat := strings.TrimSpace(manifest.AsString(c["pattern"]))
-				if pat == "" {
-					continue
-				}
-				for _, rel := range matchedFiles {
-					raw, err := os.ReadFile(filepath.Join(repo, rel))
-					if err != nil || !utf8.Valid(raw) {
-						continue
-					}
-					if strings.Contains(string(raw), pat) {
-						report.Failures = append(report.Failures, fmt.Sprintf(
-							"违反 MUST_NOT 约束 [%s]: %s 包含禁用模式 %q（%s）",
-							manifest.AsString(p["id"]), rel, pat, manifest.AsString(c["text"]),
-						))
-					}
-				}
-			}
-		}
-	}
-
-	report.Passed = len(report.Failures) == 0 && (!strict || len(report.Warnings) == 0)
-	return report
+// A rename across the isolation boundary must account for the source as well.
+func isolated(f gitutil.FileStat, roots []string) bool {
+	return IsExtensionPath(f.Path, roots) && (f.OldPath == "" || IsExtensionPath(f.OldPath, roots))
 }
 
-func scanConflictMarkers(path string) []int {
-	raw, err := os.ReadFile(path)
-	if err != nil || !utf8.Valid(raw) {
-		return nil
-	}
-	var hits []int
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	for i, line := range lines {
-		if conflictMarkerRe.MatchString(line) {
-			hits = append(hits, i+1)
-		}
-	}
-	return hits
+func registered(f gitutil.FileStat, roots []string, patterns pathSet) bool {
+	covered := func(p string) bool { return IsExtensionPath(p, roots) || patterns.matches(p) }
+	return covered(f.Path) && (f.OldPath == "" || covered(f.OldPath))
 }

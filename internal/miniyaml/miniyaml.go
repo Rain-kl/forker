@@ -144,6 +144,9 @@ func (p *parser) parseSeq(seqIndent int) ([]any, error) {
 						return nil, err
 					}
 					for k, v := range more {
+						if k == key {
+							return nil, fmt.Errorf("第 %d 行的列表项含重复字段 %q", tk.lineNo, k)
+						}
 						obj[k] = v
 					}
 				}
@@ -180,6 +183,9 @@ func (p *parser) parseMap(mapIndent int) (map[string]any, error) {
 			return nil, fmt.Errorf("第 %d 行: 无法解析映射项 %q", tk.lineNo, tk.text)
 		}
 		key := m[1]
+		if _, exists := obj[key]; exists {
+			return nil, fmt.Errorf("第 %d 行: 重复字段 %q", tk.lineNo, key)
+		}
 		rawVal := strings.TrimSpace(m[2])
 		p.pos++
 

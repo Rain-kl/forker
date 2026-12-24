@@ -15,10 +15,11 @@ description: 分析开源上游项目的架构边界、版本基线、官方配�
 
 1. 确认当前仓库的 Git remote、分支与上游基线（如存在 `upstream` remote）：
    ```bash
-   git remote -v
+   git remote
    git branch -vv
-   git merge-base HEAD upstream/main 2>/dev/null || git describe --tags --always
+   git merge-base --all HEAD <upstream-ref>
    ```
+   核对上游身份时隐藏 URL 中的凭据。找不到唯一共同祖先时调查浅克隆、历史重写或快照导入。不要把本地最近 Tag 当作上游基线。
 2. 检查是否已存在 `.fork/manifest.yaml` 或 `AGENTS.md`，避免重复调研已有结论。
 
 ## 执行步骤

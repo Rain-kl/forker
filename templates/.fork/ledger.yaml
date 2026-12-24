@@ -1,24 +1,59 @@
-schema_version: 2
+schema_version: 3
 
 upstream_branch: main
+# 仅完整 merge/rebase 通过验收后推进指针。单项回补保留原值。
 last_synced_sha: ""
 last_synced_tag: ""
 
 sync_runs: []
-# 示例条目：
-#  - id: 2026-12-v2.0
-#    started: 2026-12-24
+# 首次登记将 sync_runs: [] 改成 sync_runs:。命令输出和用户决定必须能回查。
+#  - id: sync-release
+#    started: ""
 #    completed: ""
-#    from_sha: ""
-#    target_sha: ""
-#    method: merge                     # rebase | merge | cherry-pick
+#    method: merge                     # merge | rebase | cherry-pick
 #    status: planned                   # planned | in_progress | paused | completed | abandoned
+#    from_sha: ""                      # 对应同步前计划的 from_sha
+#    target_sha: ""
+#    fork_before_sha: ""               # 对应同步前计划的 head_sha
+#    fork_after_sha: ""                # 验证过的代码提交，之后只改台账
 #    units:
-#      - ref: v2.0.0
+#      - ref: ""
 #        status: pending               # pending | processed | conflicted | skipped
-#        strategy: BLEND               # BLEND | ACCEPT_UPSTREAM | KEEP_OURS | MANUAL_REVIEW
+#        strategy: CLEAN               # CLEAN | BLEND | ACCEPT_UPSTREAM | KEEP_OURS | MANUAL_REVIEW
+#        conflicts: []                 # 非 CLEAN 填冲突路径或涉及取舍的文件
+#        root_cause: ""
+#        prevention: ""
+#        tradeoff: false               # 即使无文本冲突，产品取舍也须询问
+#        decision:                     # 需用户决定时记录真实选择，否则省略
+#          approved_by: ""
+#          choice: ""
+#          reference: ""
 #        patches: []
 #        semantic_review: pending      # not_needed | pending | passed | flagged
 #        validation: pending           # pending | passed | failed
 #        resolution_commit: ""
 #        notes: ""
+#    checks:                           # 证据含命令、结果、环境或可回查的 CI 链接
+#      custom:
+#        status: pending
+#        evidence: ""
+#      upstream:
+#        status: pending
+#        evidence: ""
+#      new_features:
+#        status: pending
+#        evidence: ""
+#      coexistence:
+#        status: pending
+#        evidence: ""
+#    features:                         # 同步前每项活跃定制一条，无定制时写 features: []
+#      - id: custom-auth-hook
+#        coverage: none                # none | partial | full | extension
+#        action: keep                  # keep | shrink | downgrade | change | upstreamed | retired
+#        reason: ""                    # 上游证据及保留或退出理由
+#        reachability: ""              # 用户入口 → 实际实现 → 可观察结果
+#        evidence: ""                  # 对照用例、前后结果或发布单
+#        decision:                     # action 非 keep 必填
+#          approved_by: ""
+#          choice: ""
+#          reference: ""

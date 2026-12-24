@@ -18,7 +18,7 @@ var (
 	ValidStatuses        = []string{"active", "candidate_retire", "upstreamed", "retired"}
 	ActiveStatuses       = map[string]bool{"active": true, "candidate_retire": true}
 	ValidRules           = []string{"MUST", "MUST_NOT"}
-	DefaultExtRoots      = []string{"fork/", "extensions/", ".fork/", ".agents/", "AGENTS.md"}
+	DefaultExtRoots      = []string{"fork/", "extensions/", ".fork/", ".agents/skills/", "AGENTS.md", "agents.md", ".claude/skills/", "CLAUDE.md", ".cursor/rules/forker.mdc"}
 )
 
 const (
@@ -102,59 +102,81 @@ func LoadStructured(path string) (map[string]any, error) {
 	return obj, nil
 }
 
-// LoadPolicy loads delta_policy from .fork/gates.* falling back to defaults.
-func LoadPolicy(repo string) DeltaPolicy {
+// LoadPolicy defaults only missing settings. Malformed gates must not silently
+// weaken a repository's checks.
+func LoadPolicy(repo string) (DeltaPolicy, error) {
 	policy := DefaultPolicy()
 	for _, name := range []string{"gates.yaml", "gates.yml", "gates.json"} {
 		cand := filepath.Join(repo, ".fork", name)
-		if info, err := os.Stat(cand); err != nil || info.IsDir() {
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
 			continue
 		}
 		data, err := LoadStructured(cand)
 		if err != nil {
+			return policy, err
+		}
+		if v, ok := data["schema_version"]; ok {
+			if n, _ := asInt(v); n != 2 {
+				return policy, fmt.Errorf("%s: schema_version 应为 2", name)
+			}
+		}
+		if _, ok := data["delta_policy"]; !ok {
 			break
 		}
 		dp, ok := data["delta_policy"].(map[string]any)
 		if !ok {
-			break
+			return policy, fmt.Errorf("%s: delta_policy 必须是对象", name)
 		}
-		if v, ok := asInt(dp["max_untracked_upstream_files"]); ok {
-			policy.MaxUntrackedUpstreamFiles = v
+		for key, ptr := range map[string]*int{
+			"max_untracked_upstream_files":     &policy.MaxUntrackedUpstreamFiles,
+			"warn_upstream_file_changed_lines": &policy.WarnUpstreamFileChangedLines,
+			"warn_bulk_modified_files":         &policy.WarnBulkModifiedFiles,
+		} {
+			if val, exists := dp[key]; exists {
+				n, ok := asInt(val)
+				if !ok || n < 0 {
+					return policy, fmt.Errorf("%s: %s 必须为非负整数", name, key)
+				}
+				*ptr = n
+			}
 		}
-		if v, ok := asInt(dp["warn_upstream_file_changed_lines"]); ok {
-			policy.WarnUpstreamFileChangedLines = v
-		}
-		if v, ok := asInt(dp["warn_bulk_modified_files"]); ok {
-			policy.WarnBulkModifiedFiles = v
-		}
-		if roots, ok := asStringSlice(dp["extension_roots"]); ok {
+		if raw, exists := dp["extension_roots"]; exists {
+			roots, ok := asStringSlice(raw)
+			if !ok || hasBlank(roots) {
+				return policy, fmt.Errorf("%s: extension_roots 必须是路径列表", name)
+			}
+			for _, root := range roots {
+				if !ValidRoot(root) {
+					return policy, fmt.Errorf("%s: 无效隔离路径 %q", name, root)
+				}
+			}
 			policy.ExtensionRoots = roots
 		}
 		break
 	}
-	return policy
+	return policy, nil
 }
 
-// BaseCandidates extracts ordered upstream reference candidates from manifest + defaults.
+func ValidRoot(root string) bool {
+	return filepath.IsLocal(root) && filepath.Clean(root) != "." && !strings.ContainsAny(root, "\r\n\t") && filepath.ToSlash(filepath.Clean(root)) == strings.TrimSuffix(root, "/")
+}
+
+// A missing configured branch must not silently turn into a different
+// branch or a historical SHA with a misleading behind count of zero.
 func BaseCandidates(explicit string, data map[string]any) []string {
 	if explicit != "" {
 		return []string{explicit}
 	}
-	var cands []string
-	if data != nil {
-		if fc, ok := data["fork"].(map[string]any); ok {
-			remote := strings.TrimSpace(asString(fc["upstream_remote"]))
-			branch := strings.TrimSpace(asString(fc["upstream_branch"]))
-			if remote != "" && branch != "" {
-				cands = append(cands, remote+"/"+branch)
-			}
-			if baseRef := strings.TrimSpace(asString(fc["base_ref"])); baseRef != "" {
-				cands = append(cands, baseRef)
-			}
+	if fc, ok := data["fork"].(map[string]any); ok {
+		remote, branch := asString(fc["upstream_remote"]), asString(fc["upstream_branch"])
+		if remote != "" && branch != "" {
+			return []string{remote + "/" + branch}
+		}
+		if base := asString(fc["base_ref"]); base != "" {
+			return []string{base}
 		}
 	}
-	cands = append(cands, "upstream/main", "upstream/master")
-	return cands
+	return []string{"upstream/main", "upstream/master"}
 }
 
 // Validate checks schema compliance for a parsed manifest map.
@@ -176,6 +198,14 @@ func Validate(data map[string]any, repo, path string) ValidationResult {
 	if !ok {
 		res.Errors = append(res.Errors, "缺少有效的 fork 对象。")
 	} else {
+		if root, ok := forkCfg["extension_root"]; ok && !ValidRoot(asString(root)) {
+			res.Errors = append(res.Errors, "fork.extension_root 必须为仓库内相对路径。")
+		}
+		if r, ok := forkCfg["base_ref"]; ok {
+			if _, valid := r.(string); !valid {
+				res.Errors = append(res.Errors, "fork.base_ref 必须为字符串。")
+			}
+		}
 		for _, k := range []string{"upstream_remote", "upstream_branch"} {
 			if strings.TrimSpace(asString(forkCfg[k])) == "" {
 				res.Errors = append(res.Errors, fmt.Sprintf("fork.%s 必须为非空字符串。", k))
@@ -270,6 +300,38 @@ func Validate(data map[string]any, repo, path string) ValidationResult {
 		}
 
 		if sv == 2 {
+			if raw, exists := p["upstream_deps"]; exists {
+				deps, ok := raw.([]any)
+				if !ok {
+					res.Errors = append(res.Errors, label+": upstream_deps 必须为列表。")
+				}
+				for i, d := range deps {
+					dep, _ := d.(map[string]any)
+					for _, key := range []string{"target", "kind", "expectation"} {
+						if strings.TrimSpace(asString(dep[key])) == "" {
+							res.Errors = append(res.Errors, fmt.Sprintf("%s: upstream_deps[%d].%s 必须为非空字符串。", label, i, key))
+						}
+					}
+				}
+			}
+			if raw, exists := p["applied_upstream"]; exists {
+				if _, ok := raw.(string); !ok {
+					res.Errors = append(res.Errors, label+": applied_upstream 必须是字符串。")
+				}
+			}
+			if raw, exists := p["entrypoints"]; exists {
+				paths, ok := asStringSlice(raw)
+				if !ok || hasBlank(paths) {
+					res.Errors = append(res.Errors, label+": entrypoints 必须是入口文件路径列表。")
+				}
+			}
+			checks, ok := asStringSlice(p["verification"])
+			if _, given := p["verification"]; given && (!ok || hasBlank(checks)) {
+				res.Errors = append(res.Errors, label+": verification 必须为非空字符串组成的列表。")
+			}
+			if ActiveStatuses[status] && p["load_bearing"] == true && len(checks) == 0 {
+				res.Warnings = append(res.Warnings, label+": 关键补丁缺少 verification 验证步骤。")
+			}
 			level := asString(p["level"])
 			if !contains(ValidLevels, level) {
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: level 必须为 %v 之一，当前为: %v", label, ValidLevels, p["level"]))
@@ -306,18 +368,26 @@ func Validate(data map[string]any, repo, path string) ValidationResult {
 				}
 			}
 			if (level == "L4" || level == "L5") && ActiveStatuses[status] {
+				if len(checks) == 0 {
+					res.Errors = append(res.Errors, label+": L4/L5 需要 verification。")
+				}
+				if level == "L5" && strings.TrimSpace(asString(p["retirement_criteria"])) == "" {
+					res.Errors = append(res.Errors, label+": L5 需要 retirement_criteria 退出或长期维护计划。")
+				}
 				approval, _ := p["approval"].(map[string]any)
 				if approval == nil || strings.TrimSpace(asString(approval["approved_by"])) == "" {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s 活跃补丁缺少 approval.approved_by 人工审批记录。", label, level))
+					res.Errors = append(res.Errors, fmt.Sprintf("%s: %s 活跃补丁缺少 approval.approved_by 人工审批记录。", label, level))
 				}
 			}
 			contract := strings.TrimSpace(asString(p["contract"]))
 			if contract != "" {
-				if _, err := os.Stat(filepath.Join(repo, contract)); err != nil {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 契约文件不存在: %s", label, contract))
+				if !filepath.IsLocal(contract) {
+					res.Errors = append(res.Errors, label+": contract 必须是仓库内相对路径。")
+				} else if info, err := os.Lstat(filepath.Join(repo, contract)); ActiveStatuses[status] && (err != nil || !info.Mode().IsRegular()) {
+					res.Errors = append(res.Errors, fmt.Sprintf("%s: 契约文件不存在或不是普通文件: %s", label, contract))
 				}
 			} else if (level == "L4" || level == "L5") && ActiveStatuses[status] {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s 活跃补丁强烈建议配套 .fork/contracts/<id>.md 行为契约。", label, level))
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %s 活跃补丁必须配套 contract 行为契约。", label, level))
 			}
 		}
 	}
@@ -402,6 +472,12 @@ func asInt(v any) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// Strings extracts an optional, already validated list from a manifest.
+func Strings(v any) []string {
+	out, _ := asStringSlice(v)
+	return out
 }
 
 func asStringSlice(v any) ([]string, bool) {

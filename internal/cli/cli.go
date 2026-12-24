@@ -42,6 +42,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdDelta(rest, stdout, stderr)
 	case "check-diff":
 		return cmdCheckDiff(rest, stdout, stderr)
+	case "sync-plan":
+		return cmdSyncPlan(rest, stdout, stderr)
 	case "status":
 		return cmdStatus(rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -68,7 +70,8 @@ func printHelp(w io.Writer) {
   skills              列出内置的 Fork 全生命周期 Skills
   validate-manifest   校验 .fork/manifest.yaml 结构与 L0–L5 规则
   delta               审计 Fork 相对上游基准的差异与未登记修改
-  check-diff          检查冲突标记、上游改动体量、未登记修改与 MUST_NOT 模式
+  check-diff          检查冲突标记、上游改动体量、未登记修改与 MUST/MUST_NOT 字面量
+  sync-plan           只读分析待同步区间、依赖影响及验证范围
   status              输出当前 Fork 健康摘要
   version             输出版本号
   help                显示帮助
@@ -77,7 +80,8 @@ func printHelp(w io.Writer) {
   forker init                         # 在当前 Fork 仓库一键初始化
   forker init --claude --cursor       # 额外生成 CLAUDE.md、.claude/skills/ 与 Cursor 规则
   forker delta                        # 审计相对上游基准的差异
-  forker check-diff --strict          # 提交前严格校验`)
+  forker check-diff --strict          # 提交前严格校验
+  forker check-diff --strict --sync-plan <计划.json>  # 核对同步前后的能力与验收证据`)
 }
 
 // reorderArgs moves flags before positional arguments so users can write
@@ -105,6 +109,39 @@ func reorderArgs(args []string, valueFlags map[string]bool) []string {
 	return append(flags, pos...)
 }
 
+func templateValues(det gitutil.UpstreamDetection, er string) *strings.Replacer {
+	return strings.NewReplacer(
+		"upstream_remote: upstream", fmt.Sprintf("upstream_remote: %q", det.Remote),
+		"upstream_branch: main", fmt.Sprintf("upstream_branch: %q", det.Branch),
+		`base_ref: ""`, fmt.Sprintf(`base_ref: %q`, det.BaseSHA),
+		"extension_root: fork/", fmt.Sprintf("extension_root: %q", er),
+		"    - fork/\n", fmt.Sprintf("    - %q\n", er),
+		"fork/features/", er+"features/",
+		"fork/tests/", er+"tests/",
+		"upstream/main", det.Remote+"/"+det.Branch,
+		"`fork/`", "`"+er+"`",
+	)
+}
+
+const cursorBody = "---\n" +
+	"description: Fork 非侵入式开发约束（引用根目录 AGENTS.md）\n" +
+	"alwaysApply: true\n" +
+	"---\n\n" +
+	"本仓库为长期维护的 Fork，请严格遵循根目录 `AGENTS.md` 中的 L0–L5 侵入等级模型与 `FRK` 约束规则。\n"
+
+func checkWritePath(repo, dst string) error {
+	for part := dst; part != repo; part = filepath.Dir(part) {
+		info, err := os.Lstat(part)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝通过符号链接写入 %s", part)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("init", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
@@ -115,13 +152,18 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	allAgents := fsFlags.Bool("all-agents", false, "同时启用 Claude Code 与 Cursor 适配文件")
 	minimal := fsFlags.Bool("minimal", false, "仅生成 AGENTS.md 与 .fork/，不写入 skills/")
 	dryRun := fsFlags.Bool("dry-run", false, "预览将创建的文件，不实际写入")
-	force := fsFlags.Bool("force", false, "覆盖已存在文件")
+	force := fsFlags.Bool("force", false, "覆盖同名模板和技能，保留已有清单、台账与门禁")
+	updateSkills := fsFlags.Bool("update-skills", false, "仅刷新内置技能文件，保留其他项目文件")
 
 	ordered := reorderArgs(args, map[string]bool{"upstream": true, "extension-root": true})
 	if err := fsFlags.Parse(ordered); err != nil {
 		return 2
 	}
 
+	if fsFlags.NArg() > 1 || (*updateSkills && *minimal) {
+		fmt.Fprintln(stderr, "init 只接受一个目标目录，--update-skills 与 --minimal 不能同时使用")
+		return 2
+	}
 	target := "."
 	if fsFlags.NArg() > 0 {
 		target = fsFlags.Arg(0)
@@ -145,22 +187,34 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		er += "/"
 	}
 
-	replacer := strings.NewReplacer(
-		"upstream_remote: upstream", "upstream_remote: "+det.Remote,
-		"upstream_branch: main", "upstream_branch: "+det.Branch,
-		`base_ref: ""`, fmt.Sprintf(`base_ref: %q`, det.BaseSHA),
-		`last_synced_sha: ""`, fmt.Sprintf(`last_synced_sha: %q`, det.BaseSHA),
-		"extension_root: fork/", "extension_root: "+er,
-		"upstream/main", det.Remote+"/"+det.Branch,
-		"`fork/`", "`"+er+"`",
-	)
+	if !manifest.ValidRoot(er) || strings.ContainsAny(det.Remote+det.Branch, "\r\n\t") || det.Remote == "" || det.Branch == "" {
+		fmt.Fprintln(stderr, "上游参数或仓库内隔离目录无效")
+		return 2
+	}
+	replacer := templateValues(det, er)
 
 	var created []string
+	var updated []string
 	var skipped []string
 
 	writeBytes := func(dstRel string, data []byte) error {
 		dst := filepath.Join(repo, filepath.FromSlash(dstRel))
-		if existsAny(dst) && !*force {
+		state := dstRel == ".fork/manifest.yaml" || dstRel == ".fork/ledger.yaml" || dstRel == ".fork/gates.yaml"
+		if err := checkWritePath(repo, dst); err != nil {
+			return err
+		}
+		existed := existsAny(dst)
+		if state && dstRel != ".fork/ledger.yaml" {
+			for _, ext := range []string{".yml", ".json"} {
+				alt := strings.TrimSuffix(dst, ".yaml") + ext
+				if existsAny(alt) {
+					skipped = append(skipped, dstRel+"（已有 "+filepath.Base(alt)+"）")
+					return nil
+				}
+			}
+		}
+		rules := dstRel == "AGENTS.md" || dstRel == "CLAUDE.md"
+		if existed && (state || rules || (!*force && !*updateSkills)) {
 			skipped = append(skipped, dstRel)
 			return nil
 		}
@@ -172,7 +226,11 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 				return err
 			}
 		}
-		created = append(created, dstRel)
+		if existed {
+			updated = append(updated, dstRel)
+		} else {
+			created = append(created, dstRel)
+		}
 		return nil
 	}
 
@@ -193,46 +251,19 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			return err
 		}
 		for _, name := range names {
-			skillRoot := filepath.Join(repo, filepath.FromSlash(dstRootRel), name)
-			dstRel := gitutil.NormalizePath(filepath.Join(dstRootRel, name))
-			if existsAny(skillRoot) && !*force {
-				skipped = append(skipped, dstRel)
-				continue
-			}
-			if !*dryRun {
-				if *force && existsAny(skillRoot) {
-					if err := os.RemoveAll(skillRoot); err != nil {
-						return err
-					}
+			srcRoot := "skills/" + name
+			err := fs.WalkDir(forker.Assets, srcRoot, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
 				}
-				srcRoot := "skills/" + name
-				err := fs.WalkDir(forker.Assets, srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
-					if walkErr != nil {
-						return walkErr
-					}
-					relInside := strings.TrimPrefix(p, srcRoot)
-					relInside = strings.TrimPrefix(relInside, "/")
-					outPath := skillRoot
-					if relInside != "" {
-						outPath = filepath.Join(skillRoot, filepath.FromSlash(relInside))
-					}
-					if d.IsDir() {
-						return os.MkdirAll(outPath, 0o755)
-					}
-					content, err := fs.ReadFile(forker.Assets, p)
-					if err != nil {
-						return err
-					}
-					if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-						return err
-					}
-					return os.WriteFile(outPath, content, 0o644)
-				})
-				if err != nil {
-					return err
+				if d.IsDir() {
+					return nil
 				}
+				return writeEmbedded(path, dstRootRel+"/"+strings.TrimPrefix(path, "skills/"), false)
+			})
+			if err != nil {
+				return err
 			}
-			created = append(created, dstRel+"/")
 		}
 		return nil
 	}
@@ -241,7 +272,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		func() error { return writeEmbedded("templates/AGENTS.fork.md", "AGENTS.md", true) },
 		func() error { return writeEmbedded("templates/.fork/manifest.yaml", ".fork/manifest.yaml", true) },
 		func() error { return writeEmbedded("templates/.fork/ledger.yaml", ".fork/ledger.yaml", true) },
-		func() error { return writeEmbedded("templates/.fork/gates.yaml", ".fork/gates.yaml", false) },
+		func() error { return writeEmbedded("templates/.fork/gates.yaml", ".fork/gates.yaml", true) },
 		func() error {
 			return writeEmbedded(
 				"templates/.fork/contracts/feature-contract.template.md",
@@ -250,22 +281,34 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			)
 		},
 	}
+	steps = append(steps, func() error {
+		files, err := fs.Glob(forker.Assets, "templates/reviews/*.template.md")
+		if err != nil {
+			return err
+		}
+		for _, name := range files {
+			if err := writeEmbedded(name, ".fork/reviews/"+filepath.Base(name), false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if *updateSkills {
+		steps = nil
+	}
 	if !*minimal {
 		steps = append(steps, func() error { return installSkills(".agents/skills") })
 	}
 	if *withClaude || *allAgents {
-		steps = append(steps, func() error { return writeBytes("CLAUDE.md", []byte("@AGENTS.md\n")) })
+		if !*updateSkills {
+			steps = append(steps, func() error { return writeBytes("CLAUDE.md", []byte("@AGENTS.md\n")) })
+		}
 		if !*minimal {
 			steps = append(steps, func() error { return installSkills(".claude/skills") })
 		}
 	}
-	if *withCursor || *allAgents {
-		rule := "---\n" +
-			"description: Fork 非侵入式开发约束（引用根目录 AGENTS.md）\n" +
-			"alwaysApply: true\n" +
-			"---\n\n" +
-			"本仓库为长期维护的 Fork，请严格遵循根目录 `AGENTS.md` 中的 L0–L5 侵入等级模型与 `FRK` 约束规则。\n"
-		steps = append(steps, func() error { return writeBytes(".cursor/rules/forker.mdc", []byte(rule)) })
+	if !*updateSkills && (*withCursor || *allAgents) {
+		steps = append(steps, func() error { return writeBytes(".cursor/rules/forker.mdc", []byte(cursorBody)) })
 	}
 
 	for _, step := range steps {
@@ -280,17 +323,14 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		header = "[DRY-RUN] 计划初始化"
 	}
 	fmt.Fprintf(stdout, "%s: %s\n", header, repo)
-	if det.Detected {
-		if det.BaseSHA != "" {
-			fmt.Fprintf(stdout, "已自动识别上游基准: %s/%s @ %s\n", det.Remote, det.Branch, det.BaseSHA)
+	if !*updateSkills {
+		if det.Detected {
+			fmt.Fprintf(stdout, "探测到上游 %s/%s，共同祖先 %s（未验收）\n", det.Remote, det.Branch, det.BaseSHA)
 		} else {
-			fmt.Fprintf(stdout, "已自动识别上游基准: %s/%s\n", det.Remote, det.Branch)
+			fmt.Fprintf(stdout, "上游配置: %s/%s（未检测到 upstream remote 或没有唯一共同祖先，请检查 remote、分支与 fetch 历史）\n", det.Remote, det.Branch)
 		}
-	} else {
-		fmt.Fprintf(stdout, "默认上游配置: %s/%s（未检测到 upstream remote，后续可运行 `git remote add upstream <上游地址>`）\n", det.Remote, det.Branch)
+		fmt.Fprintf(stdout, "隔离目录约定: %s\n", er)
 	}
-	fmt.Fprintf(stdout, "隔离目录约定: %s\n", er)
-	fmt.Fprintln(stdout, "初始化完成，现在可直接打开你的 AI 编程工具开始开发。")
 
 	if len(created) > 0 {
 		if *dryRun {
@@ -302,8 +342,18 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  + %s\n", c)
 		}
 	}
+	if len(updated) > 0 {
+		if *dryRun {
+			fmt.Fprintln(stdout, "\n将更新:")
+		} else {
+			fmt.Fprintln(stdout, "\n已更新:")
+		}
+		for _, u := range updated {
+			fmt.Fprintf(stdout, "  ~ %s\n", u)
+		}
+	}
 	if len(skipped) > 0 {
-		fmt.Fprintln(stdout, "\n已跳过（已存在，传 --force 可覆盖）:")
+		fmt.Fprintln(stdout, "\n已跳过（保留已有文件，请核对项目配置及 AGENTS.md 路由）:")
 		for _, s := range skipped {
 			fmt.Fprintf(stdout, "  = %s\n", s)
 		}
@@ -424,7 +474,7 @@ func cmdDelta(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !gitutil.IsRepo(repo) {
-		fmt.Fprintf(stderr, "错误: 不是有效的 Git 仓库: %s\n", repo)
+		fmt.Fprintf(stderr, "错误: 请指定 Git 工作树根目录: %s\n", repo)
 		return 1
 	}
 
@@ -433,12 +483,21 @@ func cmdDelta(args []string, stdout, stderr io.Writer) int {
 	if mPath != "" {
 		data, err = manifest.LoadStructured(mPath)
 		if err != nil {
+			if *asJSON {
+				writeJSON(stdout, guard.DeltaReport{ManifestPath: mPath, Error: err.Error()})
+				return 1
+			}
 			fmt.Fprintf(stderr, "错误: %v\n", err)
 			return 1
 		}
 	}
-	policy := manifest.LoadPolicy(repo)
-	report := guard.ComputeDelta(repo, *baseFlag, data, mPath, policy)
+	policy, policyErr := manifest.LoadPolicy(repo)
+	var report guard.DeltaReport
+	if policyErr != nil {
+		report.Error = policyErr.Error()
+	} else {
+		report = guard.ComputeDelta(repo, *baseFlag, data, mPath, policy)
+	}
 	if report.Error != "" {
 		if *asJSON {
 			writeJSON(stdout, report)
@@ -505,10 +564,11 @@ func cmdCheckDiff(args []string, stdout, stderr io.Writer) int {
 	maxLines := fsFlags.Int("max-upstream-lines", -1, "覆盖单上游文件改动告警阈值")
 	maxBulk := fsFlags.Int("max-bulk-files", -1, "覆盖批量修改文件告警阈值")
 	strict := fsFlags.Bool("strict", false, "将告警也视为失败（非零退出）")
+	planFile := fsFlags.String("sync-plan", "", "对照同步前 sync-plan --json 文件验收本轮结果")
 	asJSON := fsFlags.Bool("json", false, "输出 JSON")
 	valueFlags := map[string]bool{
 		"repo": true, "base": true, "manifest": true,
-		"max-upstream-lines": true, "max-bulk-files": true,
+		"max-upstream-lines": true, "max-bulk-files": true, "sync-plan": true,
 	}
 	if err := fsFlags.Parse(reorderArgs(args, valueFlags)); err != nil {
 		return 2
@@ -520,7 +580,7 @@ func cmdCheckDiff(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !gitutil.IsRepo(repo) {
-		fmt.Fprintf(stderr, "错误: 不是有效的 Git 仓库: %s\n", repo)
+		fmt.Fprintf(stderr, "错误: 请指定 Git 工作树根目录: %s\n", repo)
 		return 1
 	}
 
@@ -530,14 +590,17 @@ func cmdCheckDiff(args []string, stdout, stderr io.Writer) int {
 	if mPath != "" {
 		data, mErr = manifest.LoadStructured(mPath)
 	}
-	policy := manifest.LoadPolicy(repo)
+	policy, policyErr := manifest.LoadPolicy(repo)
+	if mErr == nil {
+		mErr = policyErr
+	}
 	if *maxLines >= 0 {
 		policy.WarnUpstreamFileChangedLines = *maxLines
 	}
 	if *maxBulk >= 0 {
 		policy.WarnBulkModifiedFiles = *maxBulk
 	}
-	report := guard.CheckDiff(repo, *baseFlag, data, mPath, mErr, policy, *strict)
+	report := guard.CheckDiff(repo, *baseFlag, data, mPath, mErr, policy, *strict, *planFile)
 	if *asJSON {
 		writeJSON(stdout, report)
 	} else {
@@ -588,7 +651,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !gitutil.IsRepo(repo) {
-		fmt.Fprintf(stderr, "错误: 不是有效的 Git 仓库: %s\n", repo)
+		fmt.Fprintf(stderr, "错误: 请指定 Git 工作树根目录: %s\n", repo)
 		return 1
 	}
 
@@ -609,12 +672,18 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			data = loaded
 			vr := manifest.Validate(data, repo, mPath)
 			v := vr.Valid
+			mNote = strings.Join(append(vr.Errors, vr.Warnings...), " / ")
 			mValid = &v
 		}
 	}
 
-	policy := manifest.LoadPolicy(repo)
-	delta := guard.ComputeDelta(repo, *baseFlag, data, mPath, policy)
+	policy, policyErr := manifest.LoadPolicy(repo)
+	var delta guard.DeltaReport
+	if policyErr != nil {
+		delta.Error = policyErr.Error()
+	} else {
+		delta = guard.ComputeDelta(repo, *baseFlag, data, mPath, policy)
+	}
 	summary := statusSummary{
 		Repo:          repo,
 		ManifestPath:  mPath,
@@ -639,17 +708,20 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 			state = "存在错误"
 		}
 		fmt.Fprintf(stdout, "Manifest: %s (%s)\n", rel, state)
+		if mNote != "" {
+			fmt.Fprintln(stdout, mNote)
+		}
 	}
 	if delta.Error != "" {
 		fmt.Fprintf(stdout, "上游对比: 不可用 (%s)\n", delta.Error)
 		return 0
 	}
 	if delta.Ahead != nil && delta.Behind != nil {
-		fmt.Fprintf(stdout, "上游基准: %s @ %s | ahead %d / behind %d\n",
+		fmt.Fprintf(stdout, "上游引用: %s | 共同祖先 %s | ahead %d / behind %d\n",
 			delta.BaseRef, shortSHA(delta.MergeBase), *delta.Ahead, *delta.Behind,
 		)
 	} else {
-		fmt.Fprintf(stdout, "上游基准: %s @ %s\n", delta.BaseRef, shortSHA(delta.MergeBase))
+		fmt.Fprintf(stdout, "上游引用: %s | 共同祖先 %s\n", delta.BaseRef, shortSHA(delta.MergeBase))
 	}
 	fmt.Fprintf(stdout, "差异文件: %d (隔离 %d / 已登记上游 %d / 未登记上游 %d)\n",
 		delta.TotalChangedFiles, len(delta.ExtensionFiles),

@@ -15,8 +15,9 @@ description: 审查 Fork 仓库中的单次改动或 PR diff 是否违反非侵�
 
 1. **运行确定性 diff 检查**：
    ```bash
-   forker check-diff --base <upstream-or-base-ref>
+   forker check-diff --base <pr-base-or-upstream>
    ```
+   单个 PR 使用目标分支作基准，长期差异使用上游。若两者不同，两份报告分别标注。另看 `git diff --cached`、`git diff` 和未跟踪文件，部分暂存时以实际待提交快照复核。
    记录工具报告的：冲突标记、修改的上游文件数、单文件改动行数告警、批量修改告警、未登记差异。
 2. **逐文件审阅实际 `git diff`**（优先看上游文件改动，再看隔离目录）：
    ```bash
@@ -42,7 +43,7 @@ description: 审查 Fork 仓库中的单次改动或 PR diff 是否违反非侵�
 
 ## 输出模板
 
-参考 Forker 仓库的 `templates/reviews/invasive-change-review.template.md` 输出审查报告，并附上实际执行的 `check-diff` 输出关键摘录。
+参考目标仓库的 `.fork/reviews/invasive-change-review.template.md` 输出审查报告，并附上实际执行的 `check-diff` 输出关键摘录。
 
 ## 退出条件
 
