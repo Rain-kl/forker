@@ -6,11 +6,11 @@ set -eu
 # atomically installs into INSTALL_DIR (defaults to ~/.local/bin).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/<owner>/forker/main/install.sh | FORKER_REPO=<owner>/forker sh
-#   FORKER_REPO=<owner>/forker INSTALL_DIR=/usr/local/bin sh install.sh
-#   sh install.sh --repo <owner>/forker --dir "$HOME/.local/bin"
+#   curl -fsSL https://raw.githubusercontent.com/rain-kl/forker/main/install.sh | sh
+#   INSTALL_DIR=/usr/local/bin sh install.sh
+#   sh install.sh --repo <owner/repo> --dir "$HOME/.local/bin"
 
-FORKER_REPO="${FORKER_REPO:-}"
+FORKER_REPO="${FORKER_REPO:-rain-kl/forker}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 RELEASE_TAG="${FORKER_RELEASE_TAG:-latest}"
 BASE_URL="${FORKER_BASE_URL:-}"
@@ -20,7 +20,7 @@ usage() {
 Usage: install.sh [--repo <owner/repo>] [--dir <install_dir>]
 
 Environment variables:
-  FORKER_REPO         GitHub repository in owner/repo format (required unless FORKER_BASE_URL is set)
+  FORKER_REPO         GitHub repository in owner/repo format (default: rain-kl/forker)
   INSTALL_DIR         Target directory for the binary (default: \$HOME/.local/bin)
   FORKER_RELEASE_TAG  Release channel ref (default: latest)
   FORKER_BASE_URL     Override download base URL (advanced/mirror/testing)

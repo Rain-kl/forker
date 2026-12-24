@@ -44,16 +44,16 @@ Forker 帮助 AI 维护与上游共享 Git 历史的长期分支。**先明确�
 推送到 GitHub 后，CI 会对 `main` 分支的每一次提交执行集成校验并自动发布新构建（版本号直接取 12 位 commit hash，无需打版本 Tag，统一更新滚动 `latest` Release）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<owner>/forker/main/install.sh | FORKER_REPO=<owner>/forker sh
+curl -fsSL https://raw.githubusercontent.com/rain-kl/forker/main/install.sh | sh
 ```
 
 自定义安装目录：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<owner>/forker/main/install.sh | FORKER_REPO=<owner>/forker INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/rain-kl/forker/main/install.sh | INSTALL_DIR=/usr/local/bin sh
 ```
 
-> 将 `<owner>/forker` 替换为你的实际 GitHub 仓库路径即可；脚本会自动识别 `linux`/`darwin`、`amd64`/`arm64`，校验 SHA-256 并原子替换安装。
+> 脚本会自动识别 `linux`/`darwin`、`amd64`/`arm64`，校验 SHA-256 并原子替换安装；如需指定其他仓库或镜像，可传 `FORKER_REPO=<owner>/<repo>` 或 `FORKER_BASE_URL`。
 
 ### 2. 从源码编译安装
 

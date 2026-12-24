@@ -111,7 +111,7 @@ jobs:
             echo ""
             echo "### One-line Install"
             echo '```sh'
-            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | FORKER_REPO=${GITHUB_REPOSITORY} sh"
+            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh"
             echo '```'
           } > dist/NOTES.md
 
