@@ -22,12 +22,20 @@ Forker 把防线前移到**开发阶段**，并串起**分析 → 设计 → 契
 
 ## 30 秒上手
 
-### 1. 安装或构建单一二进制
+### 1. 一键编译安装
 
 ```bash
+make              # 编译并安装到 ~/.local/bin/forker（自动覆盖更新）
+make update       # 若已关联远端分支，先 git pull --ff-only 再重装
+make uninstall    # 卸载已安装的二进制
+```
+
+也可自定义安装目录或直接用 Go 命令：
+
+```bash
+make INSTALL_DIR=/usr/local/bin install
+# 或：
 go install ./cmd/forker
-# 或直接编译到当前目录：
-go build -o forker ./cmd/forker
 ```
 
 ### 2. 在你的 Fork 项目里一条命令初始化
