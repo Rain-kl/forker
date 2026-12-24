@@ -1,11 +1,9 @@
 APP          := forker
 PKG          := ./cmd/forker
 BUILD_DIR    := dist
-BASE_VERSION := 0.1.0
-GIT_TAG      := $(shell git describe --tags --exact-match 2>/dev/null)
-GIT_SHA      := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+GIT_SHA      := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 GIT_DIRTY    := $(shell test -n "$$(git status --porcelain 2>/dev/null)" && echo -dirty)
-VERSION      := $(if $(GIT_TAG),$(GIT_TAG),$(BASE_VERSION)+$(GIT_SHA)$(GIT_DIRTY))
+VERSION      := $(GIT_SHA)$(GIT_DIRTY)
 LDFLAGS      := -s -w -X forker/internal/cli.Version=$(VERSION)
 
 # Prefer ~/.local/bin so the binary persists across Go toolchain upgrades (e.g. mise/asdf).

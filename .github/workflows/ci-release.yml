@@ -1,0 +1,144 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Integration Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check install.sh syntax
+        run: sh -n install.sh
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -v ./...
+
+      - name: Build smoke check
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          version="$(git rev-parse --short=12 HEAD)"
+          go build -trimpath -ldflags "-s -w -X forker/internal/cli.Version=${version}" -o /tmp/forker-check ./cmd/forker
+          /tmp/forker-check version
+          /tmp/forker-check skills > /dev/null
+
+  release:
+    name: Publish Commit Release
+    needs: ci
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build cross-platform artifacts
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          full_sha="$(git rev-parse HEAD)"
+          version="$(git rev-parse --short=12 HEAD)"
+          mkdir -p dist
+
+          echo "${version}" > dist/version.txt
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage="dist/stage_${os}_${arch}"
+            mkdir -p "${stage}"
+            GOOS="${os}" GOARCH="${arch}" go build \
+              -trimpath \
+              -ldflags "-s -w -X forker/internal/cli.Version=${version}" \
+              -o "${stage}/forker" \
+              ./cmd/forker
+            tar -C "${stage}" -czf "dist/forker_${os}_${arch}.tar.gz" forker
+            rm -rf "${stage}"
+          done
+
+          (cd dist && sha256sum forker_*.tar.gz version.txt > checksums.txt)
+
+          {
+            echo "Commit: \`${full_sha}\`"
+            echo "Version: \`${version}\`"
+            echo ""
+            echo "### Recent Commit"
+            git log -n 1 --pretty=format:"%s%n%n%b"
+            echo ""
+            echo "### One-line Install"
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | FORKER_REPO=${GITHUB_REPOSITORY} sh"
+            echo '```'
+          } > dist/NOTES.md
+
+          echo "FULL_SHA=${full_sha}" >> "$GITHUB_ENV"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Update rolling latest release
+        run: |
+          set -eu
+          assets="dist/forker_linux_amd64.tar.gz dist/forker_linux_arm64.tar.gz dist/forker_darwin_amd64.tar.gz dist/forker_darwin_arm64.tar.gz dist/checksums.txt dist/version.txt"
+
+          # Keep a single rolling `latest` release ref so every commit publishes a new version
+          # without accumulating version tags.
+          if gh release view latest >/dev/null 2>&1; then
+            git tag -f latest "$FULL_SHA"
+            git push -f origin refs/tags/latest
+            # shellcheck disable=SC2086
+            gh release upload latest $assets --clobber
+            gh release edit latest \
+              --title "forker ${VERSION}" \
+              --notes-file dist/NOTES.md \
+              --latest
+          else
+            # shellcheck disable=SC2086
+            gh release create latest $assets \
+              --target "$FULL_SHA" \
+              --title "forker ${VERSION}" \
+              --notes-file dist/NOTES.md \
+              --latest
+          fi

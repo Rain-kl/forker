@@ -17,13 +17,13 @@ const (
 type markerOpStatus string
 
 const (
-	markerCreated markerOpStatus = "created"
+	markerCreated  markerOpStatus = "created"
 	markerAppended markerOpStatus = "appended"
-	markerUpdated markerOpStatus = "updated"
-	markerSkipped markerOpStatus = "skipped"
-	markerRemoved markerOpStatus = "removed"
-	markerDeleted markerOpStatus = "deleted"
-	markerAbsent  markerOpStatus = "absent"
+	markerUpdated  markerOpStatus = "updated"
+	markerSkipped  markerOpStatus = "skipped"
+	markerRemoved  markerOpStatus = "removed"
+	markerDeleted  markerOpStatus = "deleted"
+	markerAbsent   markerOpStatus = "absent"
 )
 
 // findMarkerBounds locates exact standalone MarkerStart / MarkerEnd lines.

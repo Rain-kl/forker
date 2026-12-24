@@ -18,8 +18,8 @@ import (
 	"forker/internal/manifest"
 )
 
-// Version is the current Forker CLI version (overridable via -ldflags).
-var Version = "0.1.0"
+// Version is the current Forker CLI version (commit hash injected via -ldflags).
+var Version = "dev"
 
 // Run executes the CLI command and returns a process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {

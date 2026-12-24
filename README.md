@@ -39,10 +39,26 @@ Forker 帮助 AI 维护与上游共享 Git 历史的长期分支。**先明确�
 
 ## 安装与本地检查
 
-### 1. 一键编译安装
+### 1. 一键安装
+
+推送到 GitHub 后，CI 会对 `main` 分支的每一次提交执行集成校验并自动发布新构建（版本号直接取 12 位 commit hash，无需打版本 Tag，统一更新滚动 `latest` Release）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/<owner>/forker/main/install.sh | FORKER_REPO=<owner>/forker sh
+```
+
+自定义安装目录：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/<owner>/forker/main/install.sh | FORKER_REPO=<owner>/forker INSTALL_DIR=/usr/local/bin sh
+```
+
+> 将 `<owner>/forker` 替换为你的实际 GitHub 仓库路径即可；脚本会自动识别 `linux`/`darwin`、`amd64`/`arm64`，校验 SHA-256 并原子替换安装。
+
+### 2. 从源码编译安装
 
 ```bash
-make              # 编译并安装到 ~/.local/bin/forker（自动覆盖更新）
+make              # 编译并安装到 ~/.local/bin/forker（版本号为最新 commit hash）
 make update       # 若已关联远端分支，先 git pull --ff-only 再重装
 make uninstall    # 卸载已安装的二进制
 ```
@@ -55,7 +71,7 @@ make INSTALL_DIR=/usr/local/bin install
 go install ./cmd/forker
 ```
 
-### 2. 在你的 Fork 项目里一条命令初始化
+### 3. 在你的 Fork 项目里一条命令初始化
 
 ```bash
 cd /path/to/your-fork
@@ -97,7 +113,7 @@ forker init --update-skills --dry-run # 预览仅刷新同名内置技能，可�
 > - 在 Git 仓库中执行 `forker init` 时，会自动写入 `.fork/version.json` 并仅暂存/提交 Forker 写入的文件（提交包含 `Forker-Version` Trailer；若暂存区已有其他未提交改动会中止提交以免混入）。
 > - `forker init` 不会误把 `origin` 当成 `upstream`（因为 Fork 项目的 `origin` 通常是你自己的仓库）。若未配置 `upstream`，请先核实仓库地址、跟踪分支和本地引用。
 
-### 3. 升级已有 Fork 项目中的工作流
+### 4. 升级已有 Fork 项目中的工作流
 
 当本机 `forker` CLI 升级后，进入目标 Fork 项目运行：
 
@@ -113,7 +129,7 @@ forker upgrade --no-commit           # 仅更新文件，不自动提交
 - **始终保留**用户治理状态（`.fork/manifest.yaml`、`.fork/ledger.yaml`、`.fork/gates.yaml`、自定义契约与审查记录）以及 `AGENTS.md`/`CLAUDE.md` 中标记区块外的所有内容。
 - 若检测到旧版托管文件被本地改动，默认中止升级以免覆盖，确认后可传 `--force`。
 
-### 4. 安全卸载 / 移除
+### 5. 安全卸载 / 移除
 
 ```bash
 forker remove --dry-run              # 预览将删除和修改的内容
@@ -124,7 +140,7 @@ forker remove --purge                # 连同包含定制记录的 .fork/ 一并
 
 `forker remove` 只删除 `<!-- forker:start -->` 与 `<!-- forker:end -->` 之间的内容（保留项目原有 `AGENTS.md`/`CLAUDE.md` 内容；若移除后为空文件则一并删除），只移除与当前内置版本一致的技能入口和 Cursor 规则。自定义文件、已修改的模板和无法按默认配置重建的 `.fork/` 会保留。
 
-### 5. 日常本地校验命令
+### 6. 日常本地校验命令
 
 ```bash
 forker skills                        # 查看内置 10 个全生命周期 Skills
