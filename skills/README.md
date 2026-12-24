@@ -1,0 +1,24 @@
+# Forker Skills 技能集
+
+本目录包含覆盖 Fork 全生命周期的 **9 个标准 Agent Skills**（遵循通用 `SKILL.md` 格式，兼容 Claude Code、Codex、OpenCode、Antigravity 等）。
+
+## 技能总览
+
+| 生命周期阶段 | Skill | 核心职责 | 主要输入 | 主要输出 |
+|---|---|---|---|---|
+| 开发前调研 | [upstream-analysis](upstream-analysis/SKILL.md) | 分析上游架构、版本基线、官方扩展点与耦合热点 | 目标仓库、拟开发需求 | 上游扩展点地图 & 风险热点 |
+| 方案设计 | [extension-design](extension-design/SKILL.md) | 按 L0–L5 阶梯设计低耦合、非侵入式实现与 Minimal Seam | 扩展点地图、定制需求 | 推荐方案、侵入等级判定与升级论证 |
+| 契约登记 | [feature-contract](feature-contract/SKILL.md) | 记录定制功能行为契约、上游依赖、约束与退出条件 | 选定方案、受影响文件 | `.fork/manifest.yaml` & `.fork/contracts/<id>.md` |
+| 变更审查 | [invasive-change-review](invasive-change-review/SKILL.md) | 审查 diff 是否越级、混入无关重构或缺少登记 | 工作区/PR diff、上游基准 | 侵入式变更审查单（通过 / 退回 / 需审批） |
+| 全局审计 | [fork-delta-audit](fork-delta-audit/SKILL.md) | 审计 Fork 相对上游基线的全部差异、覆盖率与漂移 | 上游基准、`.fork/manifest.yaml` | 差异审计报告（未登记/孤儿/热点清单） |
+| 上游同步 | [upstream-sync](upstream-sync/SKILL.md) | 识别基线、分批同步、记录台账、遇硬约束冲突暂停升级 | 上游远端/目标版本、`.fork/` | 更新后的分支 + `.fork/ledger.yaml` |
+| 静默冲突审查 | [semantic-conflict-review](semantic-conflict-review/SKILL.md) | 排查无 Git 冲突标记但因依赖/语义/顺序变化导致的破坏 | 同步前后 diff、`upstream_deps` | 静默语义冲突审查报告 |
+| 回归验证 | [fork-regression-test](fork-regression-test/SKILL.md) | 执行语法、契约、差异、上游与定制回归测试门禁 | 当前仓库、`.fork/gates.yaml` | 带真实命令输出的验证结论 |
+| 补丁退出 | [patch-retirement](patch-retirement/SKILL.md) | 评估上游新能力是否覆盖本地补丁，规划降级或安全移除 | 上游更新内容、`manifest.yaml` | 补丁退出评估单与迁移/清理计划 |
+
+## 推荐组合链
+
+- **新增功能**：`upstream-analysis` → `extension-design` → `feature-contract` → （实现） → `invasive-change-review` → `fork-regression-test`
+- **PR / 代码评审**：`invasive-change-review`（必要时加 `fork-delta-audit`）
+- **常规上游同步**：`fork-delta-audit` → `upstream-sync` → `semantic-conflict-review` → `fork-regression-test` → `patch-retirement`
+- **接手失同步存量 Fork**：`fork-delta-audit` → `feature-contract`（回填核心契约） → `patch-retirement`（先做减法） → `upstream-sync`（分批） → `semantic-conflict-review` → `fork-regression-test`

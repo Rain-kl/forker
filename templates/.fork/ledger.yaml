@@ -1,0 +1,24 @@
+schema_version: 2
+
+upstream_branch: main
+last_synced_sha: ""
+last_synced_tag: ""
+
+sync_runs: []
+# 示例条目：
+#  - id: 2026-12-v2.0
+#    started: 2026-12-24
+#    completed: ""
+#    from_sha: ""
+#    target_sha: ""
+#    method: merge                     # rebase | merge | cherry-pick
+#    status: planned                   # planned | in_progress | paused | completed | abandoned
+#    units:
+#      - ref: v2.0.0
+#        status: pending               # pending | processed | conflicted | skipped
+#        strategy: BLEND               # BLEND | ACCEPT_UPSTREAM | KEEP_OURS | MANUAL_REVIEW
+#        patches: []
+#        semantic_review: pending      # not_needed | pending | passed | flagged
+#        validation: pending           # pending | passed | failed
+#        resolution_commit: ""
+#        notes: ""

@@ -1,0 +1,52 @@
+# 多 Agent 接入指南
+
+Forker 采用 **单一事实来源 + 一键初始化** 策略：全部 9 个 `SKILL.md` 与模板通过 Go `//go:embed` 直接打入单一 `forker` 二进制，开箱即用。
+
+---
+
+## 1. 在任意 Fork 项目中一键接入
+
+```bash
+# 进入你 Fork 出来的开源项目根目录
+cd /path/to/your-fork
+
+# 默认：创建 AGENTS.md + .fork/ + .agents/skills/（兼容 Codex / OpenCode / Antigravity 等）
+forker init
+
+# 如果同时用 Claude Code 或 Cursor：
+forker init --claude
+forker init --cursor
+forker init --all-agents
+
+# 如果不想把 skills/ 复制进目标仓库（例如已全局安装 skills）：
+forker init --minimal
+
+# 先预览不落盘：
+forker init --dry-run
+```
+
+`forker init` 会自动检测目标仓库中的 `upstream` remote、默认分支和 `merge-base` SHA，自动填入 `AGENTS.md`、`.fork/manifest.yaml` 与 `.fork/ledger.yaml`（不会误把 `origin` 当成 `upstream`）。
+
+---
+
+## 2. 各主流 AI 编程工具开箱即用情况
+
+| 工具 | 规则文件 | Skills 目录 | 推荐命令 |
+|---|---|---|---|
+| **Codex** | `AGENTS.md`（原生自动读取） | `.agents/skills/` | `forker init` |
+| **OpenCode** | `AGENTS.md`（原生自动读取） | `.agents/skills/` | `forker init` |
+| **Antigravity** | `AGENTS.md` | `.agents/skills/` | `forker init` |
+| **Claude Code** | `CLAUDE.md`（内含 `@AGENTS.md`） | `.claude/skills/` | `forker init --claude` |
+| **Cursor** | `.cursor/rules/forker.mdc`（指向 `AGENTS.md`） | 按需指向 `.agents/skills/<name>/SKILL.md` | `forker init --cursor` |
+| **同时使用多工具** | 全部自动衔接同一份 `AGENTS.md` | `.agents/skills/` + `.claude/skills/` | `forker init --all-agents` |
+
+> 所有额外生成的规则文件都只写极短的引用指针，真正的规则正文始终只有根目录 `AGENTS.md` 一份，避免多份规则随时间漂移。
+
+---
+
+## 3. 全局挂载 Skills（可选）
+
+如果你不想在每个 Fork 项目里提交 `.agents/skills/`：
+
+1. 将本仓库 `skills/*` 软链到用户级技能目录（如 `~/.agents/skills/`）；
+2. 在每个目标 Fork 项目里运行 `forker init --minimal`（仅写入 `AGENTS.md` 与 `.fork/`）。

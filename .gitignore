@@ -1,0 +1,13 @@
+# Go build outputs
+/forker
+/dist/
+/build/
+
+# Local secrets (never commit)
+.env
+*.env
+
+# macOS / IDEs
+.DS_Store
+.vscode/
+.idea/

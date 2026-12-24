@@ -1,0 +1,51 @@
+schema_version: 2
+
+fork:
+  upstream_remote: upstream
+  upstream_branch: main
+  base_ref: ""
+  extension_root: fork/
+
+patches: []
+# 示例条目（按需取消注释并替换为真实内容）：
+#  - id: custom-auth-hook
+#    title: 为新增登录入口接入企业 SSO 校验
+#    level: L3                         # L0 | L1 | L2 | L3 | L4 | L5
+#    extension_point: seam             # config | plugin | hook | middleware | adapter | wrapper | seam | core_patch | rewrite
+#    status: active                    # active | candidate_retire | upstreamed | retired
+#    load_bearing: true
+#    owner: platform-security
+#    tickets: []
+#    rationale: >
+#      上游当前未暴露统一的登录拦截 Hook（L1 不可行），因此在登录路由保留
+#      薄转发接入点，全部 SSO 校验逻辑隔离在 fork/features/sso/。
+#    contract: .fork/contracts/custom-auth-hook.md
+#    touches:
+#      files:
+#        - fork/features/sso/**
+#        - src/auth/login.py
+#      upstream_files:
+#        - src/auth/login.py
+#    seams:
+#      - file: src/auth/login.py
+#        symbol: handle_login
+#        kind: call_forward
+#        note: 仅调用 fork.features.sso.verify_request(request)
+#    upstream_deps:
+#      - target: src/auth/login.py:handle_login
+#        kind: signature
+#        expectation: 接收 request 对象并返回认证上下文或抛出 AuthError
+#    constraints:
+#      - rule: MUST
+#        text: 所有租户登录入口均须经过 SSO 校验。
+#      - rule: MUST_NOT
+#        text: 在未校验 SSO 令牌的情况下回退到密码登录。
+#        pattern: "allow_password_fallback"
+#    verification:
+#      - pytest fork/tests/test_sso.py
+#    retirement_criteria: 当上游提供官方 pre-auth middleware 或原生支持 SAML SSO 时评估降级或退出。
+#    # L4/L5 必填推荐：
+#    # approval:
+#    #   approved_by: ""
+#    #   approved_at: ""
+#    #   reason: ""

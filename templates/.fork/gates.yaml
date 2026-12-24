@@ -1,0 +1,23 @@
+schema_version: 2
+
+attempt_budget: 3
+
+delta_policy:
+  max_untracked_upstream_files: 0
+  warn_upstream_file_changed_lines: 30
+  warn_bulk_modified_files: 20
+  extension_roots:
+    - fork/
+    - extensions/
+    - .fork/
+    - .agents/
+    - AGENTS.md
+
+gates:
+  - name: syntax
+  - name: manifest
+  - name: delta
+  - name: constraints
+  - name: tests
+    command: ""
+    timeout_seconds: 600
